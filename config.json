@@ -1,9 +1,9 @@
 {
-  "model_name": "REPLACE_ME_IN_PHASE_1",
+  "model_name": "openrouter/free",
   "temperature": 0.0,
   "max_tool_calls": 15,
   "db_path": "data/telemetry.db",
-  "base_url": "https://api.openai.com/v1",
+  "base_url": "https://openrouter.ai/api/v1",
   "api_key_env": "LLM_API_KEY",
   "seed": 42,
   "prompt_version": "v1.0.0",

@@ -24,6 +24,18 @@ from sleuthsoc.llm.models import (
 )
 
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
+_RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+
+
+def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, base_backoff_s: float) -> float:
+    """Compute bounded backoff seconds, respecting numeric Retry-After if present."""
+    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    if retry_after is not None:
+        try:
+            return min(max(float(retry_after), 0.1), 30.0)
+        except ValueError:
+            pass
+    return min(base_backoff_s * (2**attempt), 30.0)
 
 
 def _default_transport(
@@ -31,18 +43,29 @@ def _default_transport(
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout_s: float,
+    *,
+    max_retries: int = 3,
+    base_backoff_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Send an HTTP POST JSON request using Python's standard library."""
+    """Send an HTTP POST JSON request with bounded retries on transient 429/5xx errors."""
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"LLM network error calling {url}: {exc.reason}") from exc
+    req_headers = {"User-Agent": "SleuthSOC/0.0.1", **headers}
+
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+                sleep_fn(_retry_delay_seconds(exc, attempt, base_backoff_s))
+                continue
+            raise RuntimeError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"LLM network error calling {url}: {exc.reason}") from exc
+    raise RuntimeError(f"LLM request failed after {max_retries} retries: {url}")
 
 
 class OpenAICompatibleClient(LLMClient):
@@ -87,7 +110,7 @@ class OpenAICompatibleClient(LLMClient):
             "messages": [m.to_openai_message() for m in messages],
             "temperature": eff_temp,
         }
-        if self.seed is not None:
+        if self.seed is not None and "generativelanguage.googleapis.com" not in self._endpoint:
             payload["seed"] = self.seed
         if tools:
             payload["tools"] = [t.to_openai_tool() for t in tools]

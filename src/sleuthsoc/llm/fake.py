@@ -9,7 +9,14 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from sleuthsoc.llm.models import LLMCallLog, LLMClient, LLMResponse, Message, TokenUsage, ToolSpec
+from sleuthsoc.llm.models import (
+    LLMCallLog,
+    LLMClient,
+    LLMResponse,
+    Message,
+    TokenUsage,
+    ToolSpec,
+)
 
 ResponseFactory = LLMResponse | Callable[[list[Message]], LLMResponse]
 
