@@ -22,7 +22,7 @@ from sleuthsoc.tools.schemas import (
 # Static allow-list of table schemas, columns, and indexed dimensions.
 _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
     "users": {
-        "columns": ["user_id", "full_name", "department"],
+        "columns": ["user_id", "full_name", "department", "environment_id"],
         "indexed": ["user_id"],
         "description": "User directory mapping user_id to name and department.",
     },
@@ -36,6 +36,7 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "logon_type",
             "src_ip",
             "scenario_id",
+            "environment_id",
         ],
         "indexed": ["user_id", "host_id", "timestamp_utc"],
         "description": "Authentication logon success/failure records.",
@@ -51,6 +52,7 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "process_name",
             "command_line",
             "scenario_id",
+            "environment_id",
         ],
         "indexed": ["host_id", "user_id", "timestamp_utc", "process_guid", "parent_process_guid"],
         "description": "Endpoint process creation events with parent-child GUID links.",
@@ -67,6 +69,7 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "protocol",
             "direction",
             "scenario_id",
+            "environment_id",
         ],
         "indexed": ["host_id", "dst_ip", "timestamp_utc", "process_guid"],
         "description": "Network socket connection events.",
@@ -81,6 +84,7 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "record_type",
             "resolved_ip",
             "scenario_id",
+            "environment_id",
         ],
         "indexed": ["host_id", "domain", "timestamp_utc", "process_guid"],
         "description": "DNS resolution events.",
@@ -107,8 +111,11 @@ class TelemetryToolbox:
     def _connect(self) -> sqlite3.Connection:
         return open_readonly(self.db_path)
 
-    def _effective_limit(self, requested: int) -> int:
-        return min(requested, self.max_rows_per_query, MAX_ROWS)
+    def _effective_limit(self, requested: int, max_rows_override: int | None = None) -> int:
+        cap = min(requested, self.max_rows_per_query, MAX_ROWS)
+        if max_rows_override is not None:
+            cap = min(cap, max(1, max_rows_override))
+        return cap
 
     def _enforce_window_cap(self, window_hours: float) -> None:
         if window_hours > self.max_window_hours:
@@ -117,7 +124,9 @@ class TelemetryToolbox:
                 f"({self.max_window_hours}h). Narrow start_utc/end_utc."
             )
 
-    def inspect_schema(self, args: InspectSchemaArgs) -> tuple[list[dict[str, Any]], bool]:
+    def inspect_schema(
+        self, args: InspectSchemaArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Return schema metadata for one allow-listed table or all tables."""
         targets = [args.table_name] if args.table_name else list(ALLOWED_TABLES)
         conn = self._connect()
@@ -136,7 +145,7 @@ class TelemetryToolbox:
                     continue
                 pragma_rows = execute_readonly_query(
                     conn,
-                    f"PRAGMA table_info({table})",  # table comes from ALLOWED_TABLES only
+                    f"PRAGMA table_info({table})",
                     timeout_s=self.query_timeout_s,
                 )
                 meta = _TABLE_DEFINITIONS[table]
@@ -153,11 +162,15 @@ class TelemetryToolbox:
                         ],
                     }
                 )
+            if max_rows_override is not None and len(rows) > max_rows_override:
+                return rows[:max_rows_override], True
             return rows, False
         finally:
             conn.close()
 
-    def search_auth_events(self, args: SearchAuthArgs) -> tuple[list[dict[str, Any]], bool]:
+    def search_auth_events(
+        self, args: SearchAuthArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Search authentication events by optional user, host, event_type, or src_ip."""
         return self._run_table_search(
             table="auth_events",
@@ -172,9 +185,12 @@ class TelemetryToolbox:
             end_utc=args.end_utc,
             limit=args.limit,
             window_hours=args.window_hours(),
+            max_rows_override=max_rows_override,
         )
 
-    def search_process_events(self, args: SearchProcessArgs) -> tuple[list[dict[str, Any]], bool]:
+    def search_process_events(
+        self, args: SearchProcessArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Search process creation events by host, user, name, or process GUIDs."""
         return self._run_table_search(
             table="process_events",
@@ -190,9 +206,12 @@ class TelemetryToolbox:
             end_utc=args.end_utc,
             limit=args.limit,
             window_hours=args.window_hours(),
+            max_rows_override=max_rows_override,
         )
 
-    def search_network_events(self, args: SearchNetworkArgs) -> tuple[list[dict[str, Any]], bool]:
+    def search_network_events(
+        self, args: SearchNetworkArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Search network connections by host, IP, port, direction, or process GUID."""
         return self._run_table_search(
             table="network_events",
@@ -209,9 +228,12 @@ class TelemetryToolbox:
             end_utc=args.end_utc,
             limit=args.limit,
             window_hours=args.window_hours(),
+            max_rows_override=max_rows_override,
         )
 
-    def search_dns_events(self, args: SearchDnsArgs) -> tuple[list[dict[str, Any]], bool]:
+    def search_dns_events(
+        self, args: SearchDnsArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Search DNS resolution events by host, domain, resolved_ip, or process GUID."""
         return self._run_table_search(
             table="dns_events",
@@ -226,14 +248,15 @@ class TelemetryToolbox:
             end_utc=args.end_utc,
             limit=args.limit,
             window_hours=args.window_hours(),
+            max_rows_override=max_rows_override,
         )
 
     def get_events_in_window(
-        self, args: GetEventsInWindowArgs
+        self, args: GetEventsInWindowArgs, *, max_rows_override: int | None = None
     ) -> tuple[list[dict[str, Any]], bool]:
         """Return a unified chronological timeline slice across all telemetry tables."""
         self._enforce_window_cap(args.window_hours())
-        eff_limit = self._effective_limit(args.limit)
+        eff_limit = self._effective_limit(args.limit, max_rows_override)
 
         per_table_rows: list[dict[str, Any]] = []
         truncated = False
@@ -258,7 +281,6 @@ class TelemetryToolbox:
         ]
 
         for table, filters in table_specs:
-            # Skip tables that lack the requested filter dimension (e.g. user_id on network_events)
             if args.user_id is not None and table in ("network_events", "dns_events"):
                 continue
             if args.process_guid is not None and table == "auth_events":
@@ -272,6 +294,7 @@ class TelemetryToolbox:
                 end_utc=args.end_utc,
                 limit=eff_limit,
                 window_hours=args.window_hours(),
+                max_rows_override=max_rows_override,
             )
             per_table_rows.extend(rows)
             truncated = truncated or was_cut
@@ -282,10 +305,12 @@ class TelemetryToolbox:
             per_table_rows = per_table_rows[:eff_limit]
         return per_table_rows, truncated
 
-    def get_process_tree(self, args: GetProcessTreeArgs) -> tuple[list[dict[str, Any]], bool]:
+    def get_process_tree(
+        self, args: GetProcessTreeArgs, *, max_rows_override: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Traverse ancestor and descendant processes around a seed process_guid."""
         self._enforce_window_cap(args.window_hours())
-        eff_limit = self._effective_limit(args.limit)
+        eff_limit = self._effective_limit(args.limit, max_rows_override)
 
         conn = self._connect()
         try:
@@ -315,7 +340,6 @@ class TelemetryToolbox:
 
         collected: dict[str, dict[str, Any]] = {}
 
-        # Walk upward to ancestors (bounded by max_depth and cycle check).
         curr_guid: str | None = args.process_guid
         for _ in range(args.max_depth + 1):
             if not curr_guid or curr_guid not in by_guid or curr_guid in collected:
@@ -324,7 +348,6 @@ class TelemetryToolbox:
             collected[curr_guid] = row
             curr_guid = row.get("parent_process_guid")
 
-        # Breadth-first walk downward to descendants.
         frontier: list[tuple[str, int]] = [(args.process_guid, 0)]
         visited_down: set[str] = {args.process_guid}
         while frontier:
@@ -347,40 +370,30 @@ class TelemetryToolbox:
         return ordered[:eff_limit], truncated
 
     def find_related_entities(
-        self, args: FindRelatedEntitiesArgs
+        self, args: FindRelatedEntitiesArgs, *, max_rows_override: int | None = None
     ) -> tuple[list[dict[str, Any]], bool]:
         """Discover entities linked to a seed user, host, process, IP, or domain."""
         self._enforce_window_cap(args.window_hours())
-        eff_limit = self._effective_limit(args.limit)
+        eff_limit = self._effective_limit(args.limit, max_rows_override)
 
         val = args.entity_value
         etype = args.entity_type
-
-        # Map entity type to table queries that surface connected records.
         candidates: list[dict[str, Any]] = []
+
         if etype == "user":
-            candidates.extend(
-                self._run_table_search(
-                    table="auth_events",
-                    columns=_TABLE_DEFINITIONS["auth_events"]["columns"],
-                    filters=[("user_id", val)],
-                    start_utc=args.start_utc,
-                    end_utc=args.end_utc,
-                    limit=eff_limit,
-                    window_hours=args.window_hours(),
-                )[0]
-            )
-            candidates.extend(
-                self._run_table_search(
-                    table="process_events",
-                    columns=_TABLE_DEFINITIONS["process_events"]["columns"],
-                    filters=[("user_id", val)],
-                    start_utc=args.start_utc,
-                    end_utc=args.end_utc,
-                    limit=eff_limit,
-                    window_hours=args.window_hours(),
-                )[0]
-            )
+            for tbl in ("auth_events", "process_events"):
+                candidates.extend(
+                    self._run_table_search(
+                        table=tbl,
+                        columns=_TABLE_DEFINITIONS[tbl]["columns"],
+                        filters=[("user_id", val)],
+                        start_utc=args.start_utc,
+                        end_utc=args.end_utc,
+                        limit=eff_limit,
+                        window_hours=args.window_hours(),
+                        max_rows_override=max_rows_override,
+                    )[0]
+                )
         elif etype == "host":
             for tbl in ("auth_events", "process_events", "network_events", "dns_events"):
                 candidates.extend(
@@ -392,6 +405,7 @@ class TelemetryToolbox:
                         end_utc=args.end_utc,
                         limit=eff_limit,
                         window_hours=args.window_hours(),
+                        max_rows_override=max_rows_override,
                     )[0]
                 )
         elif etype == "process":
@@ -405,6 +419,7 @@ class TelemetryToolbox:
                         end_utc=args.end_utc,
                         limit=eff_limit,
                         window_hours=args.window_hours(),
+                        max_rows_override=max_rows_override,
                     )[0]
                 )
         elif etype == "ip":
@@ -417,6 +432,7 @@ class TelemetryToolbox:
                     end_utc=args.end_utc,
                     limit=eff_limit,
                     window_hours=args.window_hours(),
+                    max_rows_override=max_rows_override,
                 )[0]
             )
             for col in ("src_ip", "dst_ip"):
@@ -429,6 +445,7 @@ class TelemetryToolbox:
                         end_utc=args.end_utc,
                         limit=eff_limit,
                         window_hours=args.window_hours(),
+                        max_rows_override=max_rows_override,
                     )[0]
                 )
             candidates.extend(
@@ -440,6 +457,7 @@ class TelemetryToolbox:
                     end_utc=args.end_utc,
                     limit=eff_limit,
                     window_hours=args.window_hours(),
+                    max_rows_override=max_rows_override,
                 )[0]
             )
         elif etype == "domain":
@@ -452,10 +470,10 @@ class TelemetryToolbox:
                     end_utc=args.end_utc,
                     limit=eff_limit,
                     window_hours=args.window_hours(),
+                    max_rows_override=max_rows_override,
                 )[0]
             )
 
-        # Deduplicate by (source_table, source_record_id) and order chronologically.
         deduped: dict[tuple[str, str], dict[str, Any]] = {}
         for row in candidates:
             key = (row["source_table"], row["source_record_id"])
@@ -475,10 +493,11 @@ class TelemetryToolbox:
         end_utc: str,
         limit: int,
         window_hours: float,
+        max_rows_override: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Run a parameterised time-windowed SELECT on an allow-listed table."""
         self._enforce_window_cap(window_hours)
-        eff_limit = self._effective_limit(limit)
+        eff_limit = self._effective_limit(limit, max_rows_override)
 
         clauses = ["timestamp_utc BETWEEN ? AND ?"]
         params: list[Any] = [start_utc, end_utc]

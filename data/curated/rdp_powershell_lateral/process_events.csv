@@ -1,0 +1,15 @@
+event_id,timestamp_utc,host_id,user_id,process_guid,parent_process_guid,process_name,command_line,scenario_id
+p-001,2026-11-20T08:56:00Z,W01,U01,pg-w01-010,pg-w01-001,chrome.exe,chrome.exe https://intranet.corp.local,rdp_powershell_lateral
+p-002,2026-11-20T09:05:10Z,W02,U02,pg-w02-010,pg-w02-001,git.exe,git status,rdp_powershell_lateral
+p-003,2026-11-20T09:12:00Z,W02,U02,pg-w02-011,pg-w02-001,python.exe,python.exe -m pytest,rdp_powershell_lateral
+p-004,2026-11-20T13:16:00Z,W03,U03,pg-w03-010,pg-w03-001,outlook.exe,outlook.exe,rdp_powershell_lateral
+p-005,2026-11-21T03:02:25Z,W23,U17,pg-w23-100,pg-w23-001,explorer.exe,C:\Windows\explorer.exe,rdp_powershell_lateral
+p-006,2026-11-21T03:03:10Z,W23,U17,pg-w23-201,pg-w23-100,cmd.exe,cmd.exe /c powershell -nop -w hidden -enc SQBFAFgA,rdp_powershell_lateral
+p-007,2026-11-21T03:03:14Z,W23,U17,pg-w23-202,pg-w23-201,powershell.exe,powershell.exe -nop -w hidden -enc SQBFAFgA,rdp_powershell_lateral
+p-008,2026-11-21T03:04:02Z,W23,U17,pg-w23-203,pg-w23-202,whoami.exe,whoami /all,rdp_powershell_lateral
+p-009,2026-11-21T03:05:18Z,W23,U17,pg-w23-204,pg-w23-202,net.exe,net view \\W24,rdp_powershell_lateral
+p-010,2026-11-21T03:15:12Z,W24,U17,pg-w24-301,pg-w24-001,cmd.exe,cmd.exe /c dir C:\Users\Public,rdp_powershell_lateral
+p-011,2026-11-21T08:52:00Z,W01,U01,pg-w01-020,pg-w01-001,excel.exe,excel.exe Q4_budget.xlsx,rdp_powershell_lateral
+p-012,2026-11-21T09:06:15Z,W02,U02,pg-w02-020,pg-w02-001,python.exe,python.exe scripts/check_build.py,rdp_powershell_lateral
+p-013,2026-11-21T09:13:45Z,W03,U03,pg-w03-020,pg-w03-001,code.exe,code.exe .,rdp_powershell_lateral
+p-014,2026-11-21T09:20:00Z,W02,U02,pg-w02-021,pg-w02-020,git.exe,git pull origin main,rdp_powershell_lateral

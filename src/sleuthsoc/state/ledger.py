@@ -1,4 +1,4 @@
-"""Structured evidence ledger and competing-hypothesis manager (Phase 5)."""
+"""Structured evidence ledger and weighted competing-hypothesis manager."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from sleuthsoc.state.models import (
     EntityRef,
+    EvidenceAssessment,
     EvidenceRecord,
     Hypothesis,
     HypothesisStatus,
@@ -15,29 +16,35 @@ from sleuthsoc.tools.schemas import ToolResult
 
 
 def _extract_entities_from_row(row: dict[str, Any]) -> list[EntityRef]:
-    """Extract normalised EntityRef objects from a telemetry row."""
+    """Extract normalised EntityRef objects safely from nullable telemetry fields."""
+    env = str(row.get("environment_id") or row.get("scenario_id") or "default")
     found: list[EntityRef] = []
     if row.get("user_id"):
-        found.append(EntityRef(entity_type="user", entity_id=str(row["user_id"])))
+        found.append(EntityRef(entity_type="user", entity_id=str(row["user_id"]), environment_id=env))
     if row.get("host_id"):
-        found.append(EntityRef(entity_type="host", entity_id=str(row["host_id"])))
+        found.append(EntityRef(entity_type="host", entity_id=str(row["host_id"]), environment_id=env))
     if row.get("process_guid"):
         found.append(
             EntityRef(
                 entity_type="process",
                 entity_id=str(row["process_guid"]),
+                environment_id=env,
                 label=row.get("process_name"),
             )
         )
     if row.get("parent_process_guid"):
         found.append(
-            EntityRef(entity_type="process", entity_id=str(row["parent_process_guid"]))
+            EntityRef(
+                entity_type="process",
+                entity_id=str(row["parent_process_guid"]),
+                environment_id=env,
+            )
         )
     for ip_field in ("src_ip", "dst_ip", "resolved_ip"):
         if row.get(ip_field):
-            found.append(EntityRef(entity_type="ip", entity_id=str(row[ip_field])))
+            found.append(EntityRef(entity_type="ip", entity_id=str(row[ip_field]), environment_id=env))
     if row.get("domain"):
-        found.append(EntityRef(entity_type="domain", entity_id=str(row["domain"])))
+        found.append(EntityRef(entity_type="domain", entity_id=str(row["domain"]), environment_id=env))
     return found
 
 
@@ -82,8 +89,17 @@ def _parse_row_timestamp(value: Any) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _estimate_row_reliability(table: str, row: dict[str, Any]) -> float:
+    """Assign conservative deterministic reliability based on field completeness."""
+    if table == "auth_events" and not row.get("src_ip"):
+        return 0.75
+    if table in ("network_events", "dns_events") and not row.get("process_guid"):
+        return 0.8
+    return 1.0
+
+
 class EvidenceLedger:
-    """Manages source-linked EvidenceRecords and competing Hypotheses on InvestigationState."""
+    """Manages source-linked EvidenceRecords and weighted competing Hypotheses."""
 
     def __init__(self, state: InvestigationState) -> None:
         self.state = state
@@ -106,18 +122,27 @@ class EvidenceLedger:
             if not src_id or src_id.startswith("schema:") or not row.get("timestamp_utc"):
                 continue
 
+            env = str(row.get("environment_id") or row.get("scenario_id") or "default")
             entities = _extract_entities_from_row(row)
             for ent in entities:
                 self.state.add_entity(ent)
 
             entity_keys = sorted({f"{e.entity_type}:{e.entity_id}" for e in entities})
+            raw_fields = {
+                k: v
+                for k, v in row.items()
+                if k not in ("source_record_id", "source_table", "raw_payload") and v is not None
+            }
             ev = EvidenceRecord(
                 evidence_id=f"ev-{len(self.state.evidence) + 1:03d}",
                 source_record_id=src_id,
                 source_table=src_table,
+                environment_id=env,
                 timestamp_utc=_parse_row_timestamp(row["timestamp_utc"]),
                 entities=entity_keys,
                 observed_fact=summarize_telemetry_row(src_table, row),
+                raw_fields=raw_fields,
+                reliability=_estimate_row_reliability(src_table, row),
                 supports=list(supports or []),
                 contradicts=list(contradicts or []),
                 query_id=result.query_id,
@@ -131,7 +156,7 @@ class EvidenceLedger:
         hypothesis_id: str,
         statement: str,
         *,
-        confidence_note: str = "",
+        rationale: str = "",
     ) -> Hypothesis:
         """Register a new hypothesis if its ID does not already exist."""
         for existing in self.state.hypotheses:
@@ -141,7 +166,7 @@ class EvidenceLedger:
             hypothesis_id=hypothesis_id,
             statement=statement,
             status="active",
-            confidence_note=confidence_note,
+            rationale=rationale,
         )
         self.state.hypotheses.append(hyp)
         return hyp
@@ -152,56 +177,98 @@ class EvidenceLedger:
         source_record_id: str,
         hypothesis_id: str,
         stance: Literal["supports", "contradicts"],
-        confidence_note: str | None = None,
+        relevance: float = 1.0,
+        reliability: float | None = None,
+        note: str | None = None,
     ) -> bool:
-        """Link an existing evidence row to a hypothesis and update its status."""
+        """Link a unique evidence record to a hypothesis with reliability/relevance weighting.
+
+        Re-linking the same `source_record_id` updates its assessment in place so
+        derived or repeated citations never double-count weight.
+        """
         ev = self.get_by_source_id(source_record_id)
         hyp = self.get_hypothesis(hypothesis_id)
         if ev is None or hyp is None:
             return False
 
+        eff_rel = ev.reliability if reliability is None else max(0.0, min(1.0, reliability))
+        eff_relevance = max(0.0, min(1.0, relevance))
+
+        # Update record-level stance links cleanly without duplicates.
         if stance == "supports":
             if hypothesis_id not in ev.supports:
                 ev.supports.append(hypothesis_id)
-            if source_record_id not in hyp.evidence_for:
-                hyp.evidence_for.append(source_record_id)
+            if hypothesis_id in ev.contradicts:
+                ev.contradicts.remove(hypothesis_id)
         else:
             if hypothesis_id not in ev.contradicts:
                 ev.contradicts.append(hypothesis_id)
-            if source_record_id not in hyp.evidence_against:
-                hyp.evidence_against.append(source_record_id)
+            if hypothesis_id in ev.supports:
+                ev.supports.remove(hypothesis_id)
 
-        self._recompute_hypothesis_status(hyp, confidence_note=confidence_note)
+        hyp.evidence_assessments[source_record_id] = EvidenceAssessment(
+            source_record_id=source_record_id,
+            stance=stance,
+            reliability=eff_rel,
+            relevance=eff_relevance,
+            note=note or "",
+        )
+        self._recompute_hypothesis(hyp, note=note)
         return True
 
     def set_hypothesis_status(
         self,
         hypothesis_id: str,
         status: HypothesisStatus,
-        confidence_note: str = "",
+        rationale: str = "",
     ) -> bool:
-        """Explicitly update a hypothesis status while preserving evidence links."""
+        """Explicitly update a hypothesis status while preserving evidence weights."""
         hyp = self.get_hypothesis(hypothesis_id)
         if hyp is None:
             return False
         hyp.status = status
-        if confidence_note:
-            hyp.confidence_note = confidence_note
+        if rationale:
+            hyp.rationale = rationale
         return True
 
-    def _recompute_hypothesis_status(
-        self, hyp: Hypothesis, *, confidence_note: str | None = None
-    ) -> None:
-        n_for = len(hyp.evidence_for)
-        n_against = len(hyp.evidence_against)
-        if n_against > 0 and n_for == 0:
+    def _recompute_hypothesis(self, hyp: Hypothesis, *, note: str | None = None) -> None:
+        """Recompute deduplicated weighted scores and proportional status."""
+        ev_for: list[str] = []
+        ev_against: list[str] = []
+        sup_score = 0.0
+        con_score = 0.0
+
+        for src_id, assessment in hyp.evidence_assessments.items():
+            if assessment.stance == "supports":
+                ev_for.append(src_id)
+                sup_score += assessment.weight
+            else:
+                ev_against.append(src_id)
+                con_score += assessment.weight
+
+        hyp.evidence_for = ev_for
+        hyp.evidence_against = ev_against
+        hyp.support_score = round(sup_score, 4)
+        hyp.contradict_score = round(con_score, 4)
+        hyp.net_score = round(sup_score - con_score, 4)
+
+        if con_score > 0 and sup_score == 0:
             hyp.status = "refuted"
-        elif n_against > 0:
-            hyp.status = "weakened"
-        elif n_for > 0:
+        elif sup_score > 0 and con_score == 0:
             hyp.status = "supported"
-        if confidence_note:
-            hyp.confidence_note = confidence_note
+        elif sup_score > 0 and con_score > 0:
+            # Substantial dominance (>= 2x contradicting weight) stays supported while noting conflict.
+            if sup_score >= 2.0 * con_score:
+                hyp.status = "supported"
+            elif con_score >= 2.0 * sup_score:
+                hyp.status = "refuted"
+            else:
+                hyp.status = "weakened"
+        else:
+            hyp.status = "active"
+
+        if note:
+            hyp.rationale = note
 
     def get_by_source_id(self, source_record_id: str) -> EvidenceRecord | None:
         """Return the EvidenceRecord matching source_record_id, if present."""

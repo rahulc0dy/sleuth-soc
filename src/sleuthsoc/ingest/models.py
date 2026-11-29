@@ -19,11 +19,13 @@ class AuthEvent(BaseModel):
 
     event_id: str = Field(min_length=1)
     timestamp_utc: datetime
-    user_id: str = Field(min_length=1)
+    user_id: str | None = Field(default=None, min_length=1)
     host_id: str = Field(min_length=1)
     event_type: Literal["logon_success", "logon_failure"]
     logon_type: int = Field(ge=2, le=11)  # Windows logon types run from 2 to 11
     src_ip: IPvAnyAddress | None = None
+    scenario_id: str = "default"
+    environment_id: str = "default"
 
     @field_validator("timestamp_utc")
     @classmethod
@@ -39,12 +41,13 @@ class ProcessEvent(BaseModel):
     event_id: str = Field(min_length=1)
     timestamp_utc: datetime
     host_id: str = Field(min_length=1)
-    user_id: str = Field(min_length=1)
+    user_id: str | None = Field(default=None, min_length=1)
     process_guid: str = Field(min_length=1)
     parent_process_guid: str | None = None
     process_name: str = Field(min_length=1)
     command_line: str = ""
-    scenario_id: str = "toy_u17"
+    scenario_id: str = "default"
+    environment_id: str = "default"
 
     @field_validator("timestamp_utc")
     @classmethod
@@ -66,7 +69,8 @@ class NetworkEvent(BaseModel):
     dst_port: int = Field(ge=1, le=65535)
     protocol: Literal["tcp", "udp"] = "tcp"
     direction: Literal["inbound", "outbound"] = "outbound"
-    scenario_id: str = "toy_u17"
+    scenario_id: str = "default"
+    environment_id: str = "default"
 
     @field_validator("timestamp_utc")
     @classmethod
@@ -86,7 +90,8 @@ class DnsEvent(BaseModel):
     domain: str = Field(min_length=1)
     record_type: Literal["A", "AAAA", "CNAME", "TXT", "MX", "PTR"] = "A"
     resolved_ip: IPvAnyAddress | None = None
-    scenario_id: str = "toy_u17"
+    scenario_id: str = "default"
+    environment_id: str = "default"
 
     @field_validator("timestamp_utc")
     @classmethod
@@ -111,7 +116,8 @@ class NormalisedEvent(BaseModel):
     domain: str | None = None
     summary: str = ""
     raw_payload: dict[str, Any] = Field(default_factory=dict)
-    scenario_id: str = "toy_u17"
+    scenario_id: str = "default"
+    environment_id: str = "default"
 
     @field_validator("timestamp_utc")
     @classmethod
@@ -120,7 +126,7 @@ class NormalisedEvent(BaseModel):
 
 
 class ExpectedEdge(BaseModel):
-    """A documented ground-truth relationship in an attack chain."""
+    """A documented ground-truth relationship in an incident chain."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -131,13 +137,13 @@ class ExpectedEdge(BaseModel):
 
 
 class GroundTruthScenario(BaseModel):
-    """Benchmark ground truth and provenance metadata for one scenario."""
+    """Scenario ground truth and provenance metadata."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     scenario_id: str = Field(min_length=1)
     title: str = Field(min_length=1)
-    split: Literal["toy", "dev", "test"]
+    split: Literal["dev", "test", "curated"] = "dev"
     task_type: Literal["seeded", "open_ended", "benign"]
     source: str = Field(min_length=1)
     license: str = Field(min_length=1)

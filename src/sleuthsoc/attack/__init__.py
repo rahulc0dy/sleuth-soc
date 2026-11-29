@@ -4,6 +4,7 @@ from sleuthsoc.attack.mapper import (
     AttackMapping,
     AttackTaxonomy,
     AttackTechnique,
+    MaliciousnessLevel,
     map_evidence_to_attack,
 )
 
@@ -12,5 +13,6 @@ __all__ = [
     "AttackMapping",
     "AttackTaxonomy",
     "AttackTechnique",
+    "MaliciousnessLevel",
     "map_evidence_to_attack",
 ]

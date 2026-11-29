@@ -1,11 +1,11 @@
-"""Validated tool registry exposing JSON schemas and safe dispatch to agents."""
+"""Validated tool registry exposing schemas, cost/permission metadata, and audit logging."""
 from __future__ import annotations
 
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
@@ -24,17 +24,20 @@ from sleuthsoc.tools.schemas import (
 )
 from sleuthsoc.tools.telemetry import TelemetryToolbox
 
-ToolHandler = Callable[[Any], tuple[list[dict[str, Any]], bool]]
+ToolHandler = Callable[..., tuple[list[dict[str, Any]], bool]]
 
 
 @dataclass(frozen=True)
 class RegisteredTool:
-    """Definition of a single validated, read-only tool."""
+    """Definition of a single validated, read-only tool with cost & permission metadata."""
 
     name: str
     description: str
     args_model: type[BaseModel]
     handler: ToolHandler
+    cost: float = 0.30
+    permission: Literal["read_only"] = "read_only"
+    scope: str = "telemetry"
 
     def to_spec(self) -> ToolSpec:
         """Export JSON Schema parameters for LLM tool calling."""
@@ -46,7 +49,7 @@ class RegisteredTool:
 
 
 class ToolRegistry:
-    """Central gatekeeper: validates, executes, bounds, and logs all tool calls."""
+    """Central gatekeeper: validates, clamps, executes, and logs all tool calls."""
 
     def __init__(self, audit_logger: AuditLogger | None = None) -> None:
         self._tools: dict[str, RegisteredTool] = {}
@@ -66,8 +69,19 @@ class ToolRegistry:
         """Return registered tool names in registration order."""
         return list(self._tools.keys())
 
-    def execute(self, name: str, raw_arguments: dict[str, Any]) -> ToolResult:
-        """Validate arguments, run the tool safely, and write an audit log entry."""
+    def get_tool_cost(self, name: str) -> float:
+        """Return the registered cost estimate for `name` (default 0.40 if unknown)."""
+        tool = self._tools.get(name)
+        return tool.cost if tool is not None else 0.40
+
+    def execute(
+        self,
+        name: str,
+        raw_arguments: dict[str, Any],
+        *,
+        max_rows_override: int | None = None,
+    ) -> ToolResult:
+        """Validate arguments, clamp row limits, run the tool safely, and audit log."""
         query_id = self.audit_logger.next_query_id()
         t0 = time.perf_counter()
 
@@ -103,7 +117,7 @@ class ToolRegistry:
             return ToolResult(query_id=query_id, tool_name=name, ok=False, error=err)
 
         try:
-            rows, truncated = tool.handler(validated_args)
+            rows, truncated = tool.handler(validated_args, max_rows_override=max_rows_override)
         except (sqlite3.Error, ValueError, TimeoutError, FileNotFoundError, OSError) as exc:
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             err = f"Tool execution error in '{name}': {exc}"
@@ -160,7 +174,7 @@ def build_default_registry(
     audit_logger: AuditLogger | None = None,
     include_extended: bool = True,
 ) -> ToolRegistry:
-    """Build the standard read-only telemetry ToolRegistry (5 core + 3 correlation tools)."""
+    """Build the standard read-only telemetry ToolRegistry."""
     registry = ToolRegistry(audit_logger=audit_logger)
 
     core_tools = [
@@ -169,30 +183,40 @@ def build_default_registry(
             description="Inspect allow-listed telemetry tables, column names, types, and indexed fields.",
             args_model=InspectSchemaArgs,
             handler=toolbox.inspect_schema,
+            cost=0.10,
+            scope="schema",
         ),
         RegisteredTool(
             name="search_auth_events",
             description="Search authentication events by user_id, host_id, event_type, src_ip, and UTC time window.",
             args_model=SearchAuthArgs,
             handler=toolbox.search_auth_events,
+            cost=0.25,
+            scope="auth_events",
         ),
         RegisteredTool(
             name="search_process_events",
             description="Search process creation events by host_id, user_id, process_name, process_guid, or parent_process_guid.",
             args_model=SearchProcessArgs,
             handler=toolbox.search_process_events,
+            cost=0.30,
+            scope="process_events",
         ),
         RegisteredTool(
             name="search_network_events",
             description="Search network connection events by host_id, src_ip, dst_ip, dst_port, direction, or process_guid.",
             args_model=SearchNetworkArgs,
             handler=toolbox.search_network_events,
+            cost=0.30,
+            scope="network_events",
         ),
         RegisteredTool(
             name="get_events_in_window",
             description="Retrieve a cross-source chronological timeline slice across auth, process, network, and DNS tables.",
             args_model=GetEventsInWindowArgs,
             handler=toolbox.get_events_in_window,
+            cost=0.55,
+            scope="cross_source",
         ),
     ]
     extended_tools = [
@@ -201,18 +225,24 @@ def build_default_registry(
             description="Search DNS query events by host_id, domain, resolved_ip, or process_guid.",
             args_model=SearchDnsArgs,
             handler=toolbox.search_dns_events,
+            cost=0.25,
+            scope="dns_events",
         ),
         RegisteredTool(
             name="get_process_tree",
             description="Trace ancestor and descendant processes around a process_guid on a host.",
             args_model=GetProcessTreeArgs,
             handler=toolbox.get_process_tree,
+            cost=0.35,
+            scope="process_events",
         ),
         RegisteredTool(
             name="find_related_entities",
             description="Find telemetry records linking a seed user, host, process, ip, or domain to related entities.",
             args_model=FindRelatedEntitiesArgs,
             handler=toolbox.find_related_entities,
+            cost=0.45,
+            scope="cross_source",
         ),
     ]
 

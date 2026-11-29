@@ -1,17 +1,26 @@
-"""Shared agent runner infrastructure: budget enforcement, tool dispatch, and checkpoints."""
+"""Shared agent runner infrastructure: central budget enforcement, tool dispatch, and checkpoints."""
 from __future__ import annotations
 
+import logging
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from sleuthsoc.agents.prompts import PROMPT_VERSION
-from sleuthsoc.llm.models import LLMClient, LLMResponse, Message, ToolCall
-from sleuthsoc.state.checkpoints import RunLogger
-from sleuthsoc.state.models import Budget, InvestigationState, ToolCallRecord
+from sleuthsoc.llm.models import LLMClient, LLMResponse, Message, ToolCall, ToolSpec
+from sleuthsoc.state.checkpoints import RunLogger, generate_run_id
+from sleuthsoc.state.models import (
+    Budget,
+    BudgetEnforcer,
+    InvestigationState,
+    ToolCallRecord,
+)
 from sleuthsoc.tools.registry import ToolRegistry
+
+logger = logging.getLogger("sleuthsoc.agents")
 
 
 class InvestigationRequest(BaseModel):
@@ -24,7 +33,7 @@ class InvestigationRequest(BaseModel):
 
 
 class BaseAgent(ABC):
-    """Common foundation ensuring identical budgets, tool execution, and logging."""
+    """Common foundation ensuring identical budgets, tool clamping, and run logging."""
 
     agent_name: str = "base"
 
@@ -49,23 +58,29 @@ class BaseAgent(ABC):
 
     def _init_state(
         self, request: InvestigationRequest
-    ) -> tuple[InvestigationState, RunLogger | None]:
-        """Initialize InvestigationState and optional step checkpoint logger."""
+    ) -> tuple[InvestigationState, BudgetEnforcer, RunLogger | None]:
+        """Initialize InvestigationState, BudgetEnforcer, and unique-ID RunLogger."""
+        t_start = time.monotonic()
+        run_id = generate_run_id(request.scenario_id or request.investigation_id, self.agent_name)
         state = InvestigationState(
             investigation_id=request.investigation_id,
+            run_id=run_id,
             agent_name=self.agent_name,
             scenario_id=request.scenario_id,
             seed_alert=request.seed_alert,
             time_window=request.time_window,
             budget=self.budget,
         )
-        logger = (
-            RunLogger(self.runs_dir, request.investigation_id)
-            if self.runs_dir is not None
-            else None
-        )
-        if logger is not None:
-            logger.save_metadata(
+        enforcer = BudgetEnforcer(self.budget, state.usage, t_start=t_start)
+
+        # Stamp audit logger with run attribution metadata.
+        self.registry.audit_logger.investigation_id = request.investigation_id
+        self.registry.audit_logger.run_id = run_id
+        self.registry.audit_logger.model_name = self.llm.model_name
+
+        run_logger = RunLogger(self.runs_dir, run_id) if self.runs_dir is not None else None
+        if run_logger is not None:
+            run_logger.save_metadata(
                 {
                     "investigation_id": request.investigation_id,
                     "agent_name": self.agent_name,
@@ -76,28 +91,61 @@ class BaseAgent(ABC):
                     "budget": self.budget.model_dump(mode="json"),
                 }
             )
-        return state, logger
+        return state, enforcer, run_logger
 
-    def _record_llm_usage(
-        self, state: InvestigationState, t_start: float, resp: LLMResponse
-    ) -> None:
-        """Update token and elapsed-time budget counters after an LLM call."""
+    def _call_llm_within_budget(
+        self,
+        *,
+        state: InvestigationState,
+        enforcer: BudgetEnforcer,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSpec] | None,
+    ) -> LLMResponse | None:
+        """Execute an LLM call only if tokens and time remain, enforcing remaining deadline."""
+        ok, reason = enforcer.can_run_llm_call()
+        if not ok:
+            logger.info("Budget prevented LLM call (%s): %s", state.run_id, reason)
+            state.stop_reason = "budget_exhausted"
+            return None
+
+        timeout_s = enforcer.effective_llm_timeout()
+        if timeout_s <= 0:
+            state.stop_reason = "budget_exhausted"
+            return None
+
+        try:
+            resp = self.llm.complete(
+                messages,
+                tools=tools,
+                prompt_version=self.prompt_version,
+                timeout_s=timeout_s,
+            )
+        except TimeoutError:
+            enforcer.refresh_elapsed()
+            state.stop_reason = "budget_exhausted"
+            return None
+
         state.usage.total_tokens += resp.usage.total_tokens
-        state.usage.elapsed_seconds = round(time.monotonic() - t_start, 3)
+        enforcer.refresh_elapsed()
+        return resp
 
     def _execute_tool_calls(
         self,
         *,
         state: InvestigationState,
+        enforcer: BudgetEnforcer,
         step: int,
         tool_calls: list[ToolCall],
         messages: list[Message],
-        t_start: float,
     ) -> list[ToolCallRecord]:
-        """Run requested tool calls within budget, appending tool messages for each."""
+        """Run requested tool calls within clamped row/call/time budget."""
         records: list[ToolCallRecord] = []
         for tc in tool_calls:
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
+                break
+
+            row_cap = enforcer.clamp_query_limit(tc.arguments.get("limit"))
+            if row_cap <= 0:
                 break
 
             state.usage.tool_calls += 1
@@ -114,18 +162,13 @@ class BaseAgent(ABC):
                 state.tool_history.append(rec)
                 records.append(rec)
                 messages.append(
-                    Message(
-                        role="tool",
-                        tool_call_id=tc.id,
-                        name=tc.name,
-                        content=err_msg,
-                    )
+                    Message(role="tool", tool_call_id=tc.id, name=tc.name, content=err_msg)
                 )
                 continue
 
-            result = self.registry.execute(tc.name, tc.arguments)
+            result = self.registry.execute(tc.name, tc.arguments, max_rows_override=row_cap)
             state.usage.rows_returned += result.row_count
-            state.usage.elapsed_seconds = round(time.monotonic() - t_start, 3)
+            enforcer.refresh_elapsed()
 
             rec = ToolCallRecord(
                 step=step,
@@ -151,17 +194,26 @@ class BaseAgent(ABC):
         return records
 
     def _save_step(
-        self, logger: RunLogger | None, step: int, state: InvestigationState
+        self, run_logger: RunLogger | None, step: int, state: InvestigationState
     ) -> None:
-        if logger is not None:
-            logger.save_step(step, state)
+        if run_logger is not None:
+            run_logger.save_step(step, state)
 
     def _finalize(
-        self, logger: RunLogger | None, state: InvestigationState, t_start: float
+        self,
+        run_logger: RunLogger | None,
+        state: InvestigationState,
+        enforcer: BudgetEnforcer,
+        *,
+        report_json_text: str | None = None,
     ) -> InvestigationState:
-        state.usage.elapsed_seconds = round(time.monotonic() - t_start, 3)
-        if logger is not None:
-            logger.save_final(state, llm_logs=self.llm.call_logs)
+        enforcer.refresh_elapsed()
+        if run_logger is not None:
+            run_logger.save_final(
+                state,
+                llm_logs=self.llm.call_logs,
+                report_json_text=report_json_text,
+            )
         return state
 
 

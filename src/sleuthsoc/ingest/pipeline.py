@@ -1,21 +1,22 @@
-"""Telemetry database build pipeline and ground-truth loader.
-
-Use `build_telemetry_db()` (or `make data`) to rebuild `data/telemetry.db` from
-`data/toy/` plus all curated scenario directories under `data/curated/`.
-Real OTRF dataset normalisers should plug into this module without altering
-files in `data/raw/`.
-"""
+"""Atomic telemetry database build pipeline, validation, and JSONL ingestion."""
 from __future__ import annotations
 
 import csv
 import json
+import logging
+import os
 import sqlite3
 from pathlib import Path
+from typing import Any
 
+from sleuthsoc.ingest.adapters.sysmon import SysmonAdapter
 from sleuthsoc.ingest.models import GroundTruthScenario
-from sleuthsoc.ingest.toy import SCHEMA, _load_csv
+from sleuthsoc.ingest.schema import SCHEMA
+from sleuthsoc.ingest.timeutil import to_utc
 
-_TELEMETRY_TABLES: list[tuple[str, str, list[str]]] = [
+logger = logging.getLogger("sleuthsoc.ingest")
+
+_CSV_TABLES: list[tuple[str, str, list[str]]] = [
     (
         "auth_events.csv",
         "auth_events",
@@ -79,52 +80,215 @@ _TELEMETRY_TABLES: list[tuple[str, str, list[str]]] = [
 
 def build_telemetry_db(
     db_path: str | Path = "data/telemetry.db",
-    toy_dir: str | Path = "data/toy",
+    *,
     curated_dir: str | Path = "data/curated",
+    jsonl_files: list[str | Path] | None = None,
+    raw_dir: str | Path | None = None,
 ) -> Path:
-    """Rebuild the canonical telemetry SQLite database from all scenario directories."""
-    db_path = Path(db_path)
-    toy_dir = Path(toy_dir)
-    curated_dir = Path(curated_dir)
+    """Atomically rebuild `db_path` from curated directories and Sysmon/OTRF JSONL files.
 
-    if db_path.exists():
-        db_path.unlink()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    Builds into a temporary SQLite file first, validates schema, duplicate IDs, and
+    UTC timestamps, and only replaces the target database on success.
+    """
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    if tmp_path.exists():
+        tmp_path.unlink()
 
-    scenario_dirs = [toy_dir]
-    if curated_dir.exists():
-        scenario_dirs.extend(sorted(p for p in curated_dir.iterdir() if p.is_dir()))
+    scenario_dirs: list[Path] = []
+    curated_path = Path(curated_dir)
+    if curated_path.exists():
+        scenario_dirs.extend(sorted(p for p in curated_path.iterdir() if p.is_dir()))
 
-    conn = sqlite3.connect(db_path)
+    extra_jsonl: list[Path] = []
+    if curated_path.exists():
+        extra_jsonl.extend(sorted(curated_path.glob("*.jsonl")))
+    if raw_dir is not None and Path(raw_dir).exists():
+        extra_jsonl.extend(sorted(Path(raw_dir).rglob("*.jsonl")))
+    if jsonl_files:
+        extra_jsonl.extend(Path(p) for p in jsonl_files)
+
     try:
-        conn.executescript(SCHEMA)
-        _load_merged_users(conn, scenario_dirs)
-        for sdir in scenario_dirs:
-            for filename, table, columns in _TELEMETRY_TABLES:
-                csv_file = sdir / filename
-                if csv_file.exists():
-                    _load_csv(conn, csv_file, table, columns, include_raw_payload=True)
-        conn.commit()
-    finally:
-        conn.close()
-    return db_path
+        conn = sqlite3.connect(tmp_path)
+        try:
+            conn.executescript(SCHEMA)
+            _load_merged_users(conn, scenario_dirs)
+
+            for sdir in scenario_dirs:
+                scenario_name = sdir.name
+                for filename, table, columns in _CSV_TABLES:
+                    csv_file = sdir / filename
+                    if csv_file.exists():
+                        _load_csv_into_table(
+                            conn,
+                            csv_file,
+                            table,
+                            columns,
+                            default_scenario_id=scenario_name,
+                            environment_id=scenario_name,
+                        )
+
+            for jpath in extra_jsonl:
+                if jpath.exists():
+                    ingest_sysmon_jsonl(
+                        conn,
+                        jpath,
+                        scenario_id=jpath.stem,
+                        environment_id=jpath.stem,
+                    )
+
+            _validate_database(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+        os.replace(tmp_path, target)
+        logger.info("Atomically built telemetry database at %s", target)
+        return target
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def build_db_from_jsonl(
+    jsonl_path: str | Path,
+    db_path: str | Path,
+    *,
+    scenario_id: str | None = None,
+    environment_id: str | None = None,
+) -> Path:
+    """Atomically build a standalone SQLite DB from one Sysmon/OTRF JSONL export."""
+    src = Path(jsonl_path)
+    if not src.exists():
+        raise FileNotFoundError(f"JSONL telemetry file not found: {src}")
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    if tmp_path.exists():
+        tmp_path.unlink()
+
+    sid = scenario_id or src.stem
+    env_id = environment_id or sid
+    try:
+        conn = sqlite3.connect(tmp_path)
+        try:
+            conn.executescript(SCHEMA)
+            ingest_sysmon_jsonl(conn, src, scenario_id=sid, environment_id=env_id)
+            _validate_database(conn)
+            conn.commit()
+        finally:
+            conn.close()
+        os.replace(tmp_path, target)
+        return target
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def ingest_sysmon_jsonl(
+    conn: sqlite3.Connection,
+    jsonl_path: str | Path,
+    *,
+    scenario_id: str,
+    environment_id: str,
+) -> dict[str, int]:
+    """Ingest a Sysmon/OTRF JSONL file into an open telemetry connection."""
+    adapter = SysmonAdapter(scenario_id=scenario_id, environment_id=environment_id)
+    buckets = adapter.parse_jsonl(jsonl_path)
+    counts: dict[str, int] = {}
+    for table, rows in buckets.items():
+        if not rows:
+            counts[table] = 0
+            continue
+        cols = list(rows[0].keys())
+        placeholders = ", ".join("?" for _ in cols)
+        tuples = [tuple(r[c] for c in cols) for r in rows]
+        conn.executemany(
+            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})",
+            tuples,
+        )
+        counts[table] = len(rows)
+    return counts
 
 
 def _load_merged_users(conn: sqlite3.Connection, scenario_dirs: list[Path]) -> None:
     """Insert unique users across all scenario directories."""
-    seen: dict[str, tuple[str, str, str]] = {}
+    seen: dict[str, tuple[str, str, str, str]] = {}
     for sdir in scenario_dirs:
         users_csv = sdir / "users.csv"
         if not users_csv.exists():
             continue
         with users_csv.open(newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                seen[row["user_id"]] = (row["user_id"], row["full_name"], row["department"])
+                seen[row["user_id"]] = (
+                    row["user_id"],
+                    row["full_name"],
+                    row["department"],
+                    row.get("environment_id", sdir.name),
+                )
     if seen:
         conn.executemany(
-            "INSERT INTO users (user_id, full_name, department) VALUES (?, ?, ?)",
+            "INSERT INTO users (user_id, full_name, department, environment_id) VALUES (?, ?, ?, ?)",
             list(seen.values()),
         )
+
+
+def _load_csv_into_table(
+    conn: sqlite3.Connection,
+    csv_path: Path,
+    table: str,
+    columns: list[str],
+    *,
+    default_scenario_id: str,
+    environment_id: str,
+) -> None:
+    with csv_path.open(newline="", encoding="utf-8") as f:
+        raw_rows = list(csv.DictReader(f))
+    if not raw_rows:
+        return
+
+    final_cols = list(columns)
+    add_scenario = "scenario_id" not in final_cols
+    if add_scenario:
+        final_cols.append("scenario_id")
+    final_cols.extend(["environment_id", "raw_payload"])
+
+    rows: list[tuple[Any, ...]] = []
+    for row in raw_rows:
+        values: list[Any] = [row[c] if row[c] != "" else None for c in columns]
+        if add_scenario:
+            values.append(row.get("scenario_id") or default_scenario_id)
+        values.append(row.get("environment_id") or environment_id)
+        values.append(json.dumps(row, sort_keys=True))
+        rows.append(tuple(values))
+
+    placeholders = ", ".join("?" for _ in final_cols)
+    conn.executemany(
+        f"INSERT INTO {table} ({', '.join(final_cols)}) VALUES ({placeholders})",
+        rows,
+    )
+
+
+def _validate_database(conn: sqlite3.Connection) -> None:
+    """Validate table presence, non-empty telemetry, and strict UTC timestamps."""
+    tables = ("auth_events", "process_events", "network_events", "dns_events")
+    total_rows = 0
+    seen_ids: set[str] = set()
+    for tbl in tables:
+        rows = conn.execute(f"SELECT event_id, timestamp_utc FROM {tbl}").fetchall()
+        total_rows += len(rows)
+        if rows:
+            to_utc([r[1] for r in rows])
+        for event_id, _ in rows:
+            if event_id in seen_ids:
+                raise ValueError(f"Duplicate global event_id detected across telemetry: {event_id}")
+            seen_ids.add(event_id)
+
+    if total_rows == 0:
+        raise ValueError("Refusing to commit an empty telemetry database (0 events ingested).")
 
 
 def load_ground_truth(path: str | Path) -> GroundTruthScenario:
@@ -134,5 +298,5 @@ def load_ground_truth(path: str | Path) -> GroundTruthScenario:
 
 
 def load_splits(path: str | Path = "data/splits.json") -> dict[str, object]:
-    """Load the frozen scenario split configuration."""
+    """Load the scenario split configuration."""
     return json.loads(Path(path).read_text(encoding="utf-8"))

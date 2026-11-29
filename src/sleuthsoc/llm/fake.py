@@ -55,6 +55,7 @@ class FakeLLM(LLMClient):
         *,
         temperature: float | None = None,
         prompt_version: str = "v1.0.0",
+        timeout_s: float | None = None,
     ) -> LLMResponse:
         """Return the next scripted response, recording the request and call log."""
         if self._cursor >= len(self._script):

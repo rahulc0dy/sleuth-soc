@@ -106,8 +106,8 @@ def test_default_transport_retries_on_429_then_succeeds(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def read(self):
-            return b'{"ok": true}'
+        def read(self, n=-1):
+            return b'{"ok": true}'[:n] if n >= 0 else b'{"ok": true}'
 
     def fake_urlopen(req, timeout=60.0):
         attempts["count"] += 1

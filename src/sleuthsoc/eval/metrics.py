@@ -1,4 +1,4 @@
-"""Evaluation metrics for event detection, provenance, chain quality, and cost (Phase 7)."""
+"""Evaluation metrics separating retrieved evidence from malicious classifications."""
 from __future__ import annotations
 
 import re
@@ -11,7 +11,7 @@ from sleuthsoc.report.renderer import InvestigationReport
 from sleuthsoc.state.graph import InvestigationGraph
 from sleuthsoc.state.models import InvestigationState
 
-_EVENT_ID_RE = re.compile(r"\b([apdn]-\d{3,6})\b")
+_EVENT_ID_RE = re.compile(r"\b([apdn]-\d{3,6}|sys-[\w-]+)\b")
 
 
 class PrecisionRecallF1(BaseModel):
@@ -52,7 +52,7 @@ def extract_cited_record_ids(text: str) -> set[str]:
 
 
 class InvestigationMetrics(BaseModel):
-    """Complete per-run quality, provenance, and cost metrics."""
+    """Complete per-run quality, uncertainty, provenance, and cost metrics."""
 
     scenario_id: str
     agent_name: str
@@ -60,6 +60,10 @@ class InvestigationMetrics(BaseModel):
     event_precision: float
     event_recall: float
     event_f1: float
+    retrieved_event_recall: float
+    contextual_evidence_coverage: float
+    benign_claim_count: int
+    uncertain_claim_count: int
     edge_precision: float
     edge_recall: float
     edge_f1: float
@@ -86,53 +90,76 @@ def evaluate_investigation(
     predicted_edges: set[tuple[str, str, str]] | None = None,
     predicted_attack_ids: set[str] | None = None,
 ) -> InvestigationMetrics:
-    """Evaluate a completed InvestigationState against GroundTruthScenario."""
+    """Evaluate a completed InvestigationState separating retrieved vs malicious events."""
     truth_events = set(ground_truth.malicious_event_ids)
 
-    # Determine flagged event IDs from explicit input, verified claims, or cited IDs in report.
+    # Strictly separate malicious predictions from benign/contextual confirmed observations.
+    benign_claims = 0
+    uncertain_claims = 0
     if flagged_event_ids is not None:
-        pred_events = set(flagged_event_ids)
-    elif report is not None and report.confirmed_claims:
-        pred_events = {
-            cid for claim in report.confirmed_claims for cid in claim.cited_record_ids
-        }
+        pred_malicious_events = set(flagged_event_ids)
+    elif report is not None:
+        pred_malicious_events = set()
+        for claim in report.confirmed_claims:
+            if claim.classification == "malicious":
+                pred_malicious_events.update(claim.cited_record_ids)
+            elif claim.classification == "benign_context":
+                benign_claims += 1
+            else:
+                uncertain_claims += 1
     else:
-        pred_events = extract_cited_record_ids(state.final_report)
+        pred_malicious_events = extract_cited_record_ids(state.final_report)
 
-    ev_prf = precision_recall_f1(pred_events, truth_events)
+    ev_prf = precision_recall_f1(pred_malicious_events, truth_events)
 
-    # Evidence coverage: ground-truth malicious events actually observed in ledger or cited.
-    observed_ids = {ev.source_record_id for ev in state.evidence} | pred_events
-    ev_cov = (
-        len(observed_ids & truth_events) / len(truth_events)
+    retrieved_ids = {ev.source_record_id for ev in state.evidence}
+    retrieved_or_cited = retrieved_ids | pred_malicious_events
+    retrieved_recall = (
+        len(retrieved_ids & truth_events) / len(truth_events)
         if truth_events
-        else 1.0
+        else (1.0 if retrieved_ids else 0.0)
+    )
+    ev_cov = (
+        len(retrieved_or_cited & truth_events) / len(truth_events)
+        if truth_events
+        else (1.0 if retrieved_ids else 0.0)
     )
 
-    # Attack-chain edge quality.
+    # Contextual entity coverage against key_entities.
+    known_entities = {f"{e.entity_type}:{e.entity_id}" for e in state.entities}
+    key_entities = set(ground_truth.key_entities)
+    contextual_cov = (
+        len(known_entities & key_entities) / len(key_entities) if key_entities else 1.0
+    )
+
+    # Attack-chain edge quality using unscoped `(type:id, relation, type:id)` tuples.
     truth_edges = {(e.src, e.relation, e.dst) for e in ground_truth.expected_edges}
     if predicted_edges is not None:
         pred_edge_set = set(predicted_edges)
     elif graph is not None:
-        pred_edge_set = {(e.src, e.relation, e.dst) for e in graph.edges}
+        pred_edge_set = graph.unscoped_edges()
     else:
         pred_edge_set = set()
     edge_prf = precision_recall_f1(pred_edge_set, truth_edges)
 
-    # Claim provenance & unsupported-claim rates.
     if report is not None:
         prov_rate = report.verification.claim_provenance_rate
         unsup_rate = report.verification.unsupported_claim_rate
     else:
-        prov_rate = 1.0 if pred_events else 0.0
-        unsup_rate = 0.0 if pred_events else 1.0
+        cited = extract_cited_record_ids(state.final_report)
+        prov_rate = 1.0 if cited else 0.0
+        unsup_rate = 0.0 if cited else 1.0
 
-    # ATT&CK technique precision/recall.
+    # Only malicious/suspicious ATT&CK mappings count as escalated techniques.
     truth_attack = set(ground_truth.mitre_techniques)
     if predicted_attack_ids is not None:
         pred_attack = set(predicted_attack_ids)
     elif report is not None:
-        pred_attack = {m.technique_id for m in report.attack_mappings}
+        pred_attack = {
+            m.technique_id
+            for m in report.attack_mappings
+            if m.maliciousness_assessed in ("confirmed_malicious", "suspicious")
+        }
     else:
         pred_attack = set()
     attack_prf = precision_recall_f1(pred_attack, truth_attack)
@@ -141,11 +168,15 @@ def evaluate_investigation(
     is_benign = ground_truth.task_type == "benign"
     fp_escalation = False
     if is_benign:
-        active_or_supported_malicious = any(
+        supported_malicious_hyp = any(
             h.status == "supported" and "benign" not in h.statement.lower()
             for h in state.hypotheses
         )
-        fp_escalation = active_or_supported_malicious or (len(pred_attack) > 0)
+        fp_escalation = (
+            supported_malicious_hyp
+            or len(pred_malicious_events) > 0
+            or len(pred_attack) > 0
+        )
 
     return InvestigationMetrics(
         scenario_id=ground_truth.scenario_id,
@@ -154,6 +185,10 @@ def evaluate_investigation(
         event_precision=ev_prf.precision,
         event_recall=ev_prf.recall,
         event_f1=ev_prf.f1,
+        retrieved_event_recall=round(retrieved_recall, 4),
+        contextual_evidence_coverage=round(contextual_cov, 4),
+        benign_claim_count=benign_claims,
+        uncertain_claim_count=uncertain_claims,
         edge_precision=edge_prf.precision,
         edge_recall=edge_prf.recall,
         edge_f1=edge_prf.f1,
@@ -179,6 +214,8 @@ def aggregate_trials(metrics_list: list[InvestigationMetrics]) -> dict[str, Any]
         "event_precision",
         "event_recall",
         "event_f1",
+        "retrieved_event_recall",
+        "contextual_evidence_coverage",
         "edge_precision",
         "edge_recall",
         "edge_f1",

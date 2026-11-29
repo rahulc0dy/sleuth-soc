@@ -4,11 +4,20 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from sleuthsoc.ingest import (
+    OtrfAdapter,
+    SysmonAdapter,
+    build_db_from_jsonl,
+    build_telemetry_db,
+    load_ground_truth,
+    load_splits,
+)
 from sleuthsoc.ingest.models import DnsEvent, NetworkEvent, ProcessEvent
-from sleuthsoc.ingest.pipeline import load_ground_truth, load_splits
 
-GT_DIR = Path(__file__).resolve().parents[1] / "data" / "ground_truth"
-SPLITS_PATH = Path(__file__).resolve().parents[1] / "data" / "splits.json"
+ROOT_DIR = Path(__file__).resolve().parents[1]
+GT_DIR = ROOT_DIR / "data" / "ground_truth"
+SPLITS_PATH = ROOT_DIR / "data" / "splits.json"
+SYSMON_SAMPLE = ROOT_DIR / "data" / "curated" / "sysmon_rdp_sample.jsonl"
 
 
 def test_process_network_dns_models_validate_and_reject_naive_timestamps():
@@ -16,13 +25,14 @@ def test_process_network_dns_models_validate_and_reject_naive_timestamps():
         event_id="p-007",
         timestamp_utc="2026-11-21T08:33:14+05:30",
         host_id="W23",
-        user_id="U17",
+        user_id=None,  # nullable user_id supported for system/unattributed events
         process_guid="pg-w23-202",
         parent_process_guid="pg-w23-201",
         process_name="powershell.exe",
         command_line="powershell.exe -enc SQBFAFgA",
     )
     assert proc.timestamp_utc.hour == 3
+    assert proc.user_id is None
 
     net = NetworkEvent(
         event_id="n-007",
@@ -48,7 +58,7 @@ def test_process_network_dns_models_validate_and_reject_naive_timestamps():
     with pytest.raises(ValidationError):
         ProcessEvent(
             event_id="p-bad",
-            timestamp_utc="2026-11-21T03:03:14",  # missing timezone
+            timestamp_utc="2026-11-21T03:03:14",
             host_id="W23",
             user_id="U17",
             process_guid="pg-1",
@@ -56,21 +66,48 @@ def test_process_network_dns_models_validate_and_reject_naive_timestamps():
         )
 
 
-def test_telemetry_db_contains_all_tables_and_planted_rows(telemetry_db):
-    conn = sqlite3.connect(telemetry_db)
-    try:
-        counts = {
-            tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-            for tbl in ("users", "auth_events", "process_events", "network_events", "dns_events")
-        }
-    finally:
-        conn.close()
+def test_sysmon_and_otrf_adapters_parse_real_event_formats(tmp_path):
+    buckets = OtrfAdapter(scenario_id="sysmon_test").load_file(SYSMON_SAMPLE)
+    assert len(buckets["auth_events"]) == 2
+    assert len(buckets["process_events"]) == 1
+    assert len(buckets["dns_events"]) == 1
+    assert len(buckets["network_events"]) == 1
+    assert buckets["dns_events"][0]["resolved_ip"] == "198.51.100.78"
 
-    assert counts["users"] == 5
-    assert counts["auth_events"] >= 16
-    assert counts["process_events"] >= 14
-    assert counts["network_events"] >= 12
-    assert counts["dns_events"] >= 10
+    # Also test nested Winlogbeat format
+    nested = [
+        {
+            "@timestamp": "2026-11-24T04:05:00Z",
+            "winlog": {
+                "event_id": 1,
+                "computer_name": "WIN-SRV01",
+                "event_data": {
+                    "ProcessGuid": "{9999}",
+                    "Image": "C:\\Windows\\System32\\cmd.exe",
+                    "CommandLine": "cmd.exe /c whoami",
+                },
+            },
+        }
+    ]
+    parsed = SysmonAdapter(scenario_id="winlog").normalise_records(nested)
+    assert parsed["process_events"][0]["process_name"] == "cmd.exe"
+    assert parsed["process_events"][0]["user_id"] is None
+
+    out_db = build_db_from_jsonl(SYSMON_SAMPLE, tmp_path / "sysmon.db")
+    assert out_db.exists()
+
+
+def test_atomic_db_build_preserves_existing_db_on_failure(tmp_path):
+    db_path = build_telemetry_db(db_path=tmp_path / "telemetry.db", curated_dir=ROOT_DIR / "data" / "curated")
+    original_bytes = db_path.read_bytes()
+
+    # Create a broken curated directory with an empty dataset -> validation must fail atomically
+    bad_curated = tmp_path / "bad_curated"
+    bad_curated.mkdir()
+    with pytest.raises(ValueError, match="empty telemetry database"):
+        build_telemetry_db(db_path=db_path, curated_dir=bad_curated)
+
+    assert db_path.read_bytes() == original_bytes
 
 
 def test_ground_truth_ids_exist_in_built_database(telemetry_db):
@@ -83,16 +120,16 @@ def test_ground_truth_ids_exist_in_built_database(telemetry_db):
     finally:
         conn.close()
 
-    for name in ("toy_u17.json", "dev_benign_admin.json", "dev_dns_exfil.json"):
+    for name in ("rdp_powershell_lateral.json", "dev_benign_admin.json", "dev_dns_exfil.json"):
         gt = load_ground_truth(GT_DIR / name)
         assert set(gt.malicious_event_ids).issubset(all_ids)
         for edge in gt.expected_edges:
             assert set(edge.supporting_event_ids).issubset(all_ids)
 
 
-def test_splits_file_has_frozen_sections():
+def test_splits_file_has_sections():
     splits = load_splits(SPLITS_PATH)
-    assert "toy_u17" in splits["toy"]
+    assert "rdp_powershell_lateral" in splits["curated"]
     assert "dev_benign_admin" in splits["dev"]
     assert "dev_dns_exfil" in splits["dev"]
     assert splits["test"] == []

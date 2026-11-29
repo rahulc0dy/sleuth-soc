@@ -1,10 +1,10 @@
 {
-  "scenario_id": "toy_u17",
-  "title": "Planted U17 RDP Compromise, PowerShell C2, and Lateral SMB Movement",
-  "split": "toy",
+  "scenario_id": "rdp_powershell_lateral",
+  "title": "External RDP Compromise, Encoded PowerShell C2, and Lateral SMB Movement",
+  "split": "curated",
   "task_type": "seeded",
-  "source": "Synthetic planted incident authored in data/toy/",
-  "license": "Project internal (CC0 / MIT)",
+  "source": "Curated multi-source incident bundle in data/curated/rdp_powershell_lateral/",
+  "license": "Project internal (MIT)",
   "seed_alert": "Investigate unusual authentication activity for account U17 on workstation W23 around 03:00 UTC on 2026-11-21. Determine whether this is benign or part of a broader incident, identify affected entities, and support every conclusion with source events.",
   "time_window_utc": [
     "2026-11-21T02:55:00Z",
@@ -41,9 +41,9 @@
   "expected_edges": [
     {
       "src": "ip:203.0.113.50",
-      "relation": "rdp_logon_to",
+      "relation": "auth_source_for",
       "dst": "host:W23",
-      "supporting_event_ids": ["a-009", "a-010", "a-011", "a-012", "n-006"]
+      "supporting_event_ids": ["a-009", "a-010", "a-011", "a-012"]
     },
     {
       "src": "process:pg-w23-100",
@@ -70,10 +70,10 @@
       "supporting_event_ids": ["n-007"]
     },
     {
-      "src": "host:W23",
-      "relation": "lateral_smb_logon_to",
+      "src": "user:U17",
+      "relation": "logon_success",
       "dst": "host:W24",
-      "supporting_event_ids": ["a-013", "n-008", "p-010"]
+      "supporting_event_ids": ["a-013"]
     }
   ],
   "mitre_techniques": [

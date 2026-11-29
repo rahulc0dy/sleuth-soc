@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Config(BaseModel):
@@ -28,6 +28,21 @@ class Config(BaseModel):
     max_window_hours: int = Field(default=168, ge=1)
     query_timeout_s: float = Field(default=5.0, gt=0.0)
     runs_dir: str = "runs"
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned.startswith(("https://", "http://")):
+            raise ValueError(f"base_url must start with http:// or https://, got {v!r}")
+        return cleaned
+
+
+def validate_live_config(config: Config) -> None:
+    """Ensure config has a configured model_name and readable API key before live calls."""
+    if not config.model_name or config.model_name == "REPLACE_ME_IN_PHASE_1":
+        raise ValueError("Set a real model_name in config.json before running live investigations.")
+    get_api_key(config.api_key_env)
 
 
 def load_config(path: str | Path) -> Config:

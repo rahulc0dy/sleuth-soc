@@ -1,4 +1,4 @@
-"""Source-linked investigation report builder and Markdown renderer (Phase 6)."""
+"""Source-linked investigation report builder and Markdown renderer."""
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
@@ -22,6 +22,7 @@ class InvestigationReport(BaseModel):
     """Structured report separating confirmed facts, hypotheses, and missing evidence."""
 
     investigation_id: str
+    run_id: str | None = None
     agent_name: str
     stop_reason: StopReason | None = None
     confirmed_claims: list[AtomicClaim] = Field(default_factory=list)
@@ -62,6 +63,7 @@ def build_report_from_state(
 
     return InvestigationReport(
         investigation_id=state.investigation_id,
+        run_id=state.run_id,
         agent_name=state.agent_name,
         stop_reason=state.stop_reason,
         confirmed_claims=confirmed,
@@ -81,6 +83,7 @@ def render_markdown_report(report: InvestigationReport) -> str:
     """Render an InvestigationReport into an auditable Markdown document."""
     lines: list[str] = [
         f"# Investigation Report: {report.investigation_id}",
+        f"- **Run ID:** `{report.run_id or report.investigation_id}`",
         f"- **Agent:** `{report.agent_name}`",
         f"- **Stop Reason:** `{report.stop_reason}`",
         (
@@ -94,7 +97,11 @@ def render_markdown_report(report: InvestigationReport) -> str:
     if report.confirmed_claims:
         for claim in report.confirmed_claims:
             cites = ", ".join(f"`{cid}`" for cid in claim.cited_record_ids)
-            lines.append(f"- {claim.text} [sources: {cites}]")
+            levels = ", ".join(claim.verification_levels_passed) or "none"
+            lines.append(
+                f"- `[{claim.classification}]` {claim.text} "
+                f"[sources: {cites} | verified: {levels}]"
+            )
     else:
         lines.append("- No verified factual claims.")
 
@@ -102,11 +109,12 @@ def render_markdown_report(report: InvestigationReport) -> str:
     if report.hypotheses:
         for hyp in report.hypotheses:
             lines.append(
-                f"- **{hyp.hypothesis_id}** (`{hyp.status}`): {hyp.statement} "
+                f"- **{hyp.hypothesis_id}** (`{hyp.status}`, support={hyp.support_score:.2f}, "
+                f"contradict={hyp.contradict_score:.2f}, net={hyp.net_score:.2f}): {hyp.statement} "
                 f"(for: {hyp.evidence_for or 'none'}, against: {hyp.evidence_against or 'none'})"
             )
-            if hyp.confidence_note:
-                lines.append(f"  - Note: {hyp.confidence_note}")
+            if hyp.rationale:
+                lines.append(f"  - Rationale: {hyp.rationale}")
     else:
         lines.append("- None recorded.")
 
@@ -132,8 +140,12 @@ def render_markdown_report(report: InvestigationReport) -> str:
             cites = ", ".join(f"`{eid}`" for eid in m.supporting_evidence_ids)
             lines.append(
                 f"- **{m.technique_id} ({m.technique_name})** — *{m.tactic}* "
-                f"(ATT&CK {m.attack_version}; evidence: {cites})"
+                f"[assessment: `{m.maliciousness_assessed}` | ATT&CK {m.attack_version} | evidence: {cites}]"
             )
+            if m.observed_behaviour:
+                lines.append(f"  - Observed: {m.observed_behaviour}")
+            if m.technique_compatibility:
+                lines.append(f"  - Compatibility note: {m.technique_compatibility}")
     else:
         lines.append("- No ATT&CK mappings supported by current evidence.")
 
@@ -149,7 +161,9 @@ def render_markdown_report(report: InvestigationReport) -> str:
         for item in report.recommended_followup:
             lines.append(f"- {item}")
     else:
-        lines.append("- Review cited source records and confirm containment scope with endpoint owners.")
+        lines.append(
+            "- Review cited source records and confirm containment scope with endpoint owners."
+        )
 
     if report.entity_graph_mermaid:
         lines.extend(["", "## 7. Entity Graph", "```mermaid", report.entity_graph_mermaid, "```"])

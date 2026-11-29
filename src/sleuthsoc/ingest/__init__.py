@@ -1,4 +1,5 @@
-"""Telemetry ingestion, validation, and database build utilities."""
+"""Telemetry ingestion, Sysmon/OTRF adapters, validation, and atomic DB build."""
+from sleuthsoc.ingest.adapters import OtrfAdapter, SysmonAdapter
 from sleuthsoc.ingest.models import (
     AuthEvent,
     DnsEvent,
@@ -8,20 +9,30 @@ from sleuthsoc.ingest.models import (
     NormalisedEvent,
     ProcessEvent,
 )
-from sleuthsoc.ingest.pipeline import build_telemetry_db, load_ground_truth, load_splits
+from sleuthsoc.ingest.pipeline import (
+    build_db_from_jsonl,
+    build_telemetry_db,
+    ingest_sysmon_jsonl,
+    load_ground_truth,
+    load_splits,
+)
+from sleuthsoc.ingest.schema import SCHEMA
 from sleuthsoc.ingest.timeutil import to_utc
-from sleuthsoc.ingest.toy import build_toy_db
 
 __all__ = [
+    "SCHEMA",
     "AuthEvent",
     "DnsEvent",
     "ExpectedEdge",
     "GroundTruthScenario",
     "NetworkEvent",
     "NormalisedEvent",
+    "OtrfAdapter",
     "ProcessEvent",
+    "SysmonAdapter",
+    "build_db_from_jsonl",
     "build_telemetry_db",
-    "build_toy_db",
+    "ingest_sysmon_jsonl",
     "load_ground_truth",
     "load_splits",
     "to_utc",

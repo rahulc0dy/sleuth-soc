@@ -117,6 +117,7 @@ class LLMClient(ABC):
         *,
         temperature: float | None = None,
         prompt_version: str = "v1.0.0",
+        timeout_s: float | None = None,
     ) -> LLMResponse:
         """Send messages and optional tool schemas to the model and return a response."""
 

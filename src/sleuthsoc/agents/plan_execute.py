@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 
 from sleuthsoc.agents.base import BaseAgent, InvestigationRequest, format_seed_prompt
 from sleuthsoc.agents.prompts import (
@@ -13,7 +12,7 @@ from sleuthsoc.agents.prompts import (
     SYNTHESIS_INSTRUCTIONS,
 )
 from sleuthsoc.llm.models import Message
-from sleuthsoc.state.models import InvestigationState, PlanStep
+from sleuthsoc.state.models import BudgetEnforcer, InvestigationState, PlanStep
 
 MAX_REPAIRS_PER_STEP = 1
 
@@ -25,12 +24,10 @@ class PlanExecuteAgent(BaseAgent):
 
     def run(self, request: InvestigationRequest) -> InvestigationState:
         """Plan, execute each step within the shared budget, and synthesize a report."""
-        t_start = time.monotonic()
-        state, logger = self._init_state(request)
+        state, enforcer, run_logger = self._init_state(request)
         seed_text = format_seed_prompt(request)
         tool_specs = self.registry.specs()
 
-        # Phase 1: single initial planning call (no tools exposed during planning).
         plan_messages = [
             Message(
                 role="system",
@@ -38,17 +35,16 @@ class PlanExecuteAgent(BaseAgent):
             ),
             Message(role="user", content=seed_text),
         ]
-        plan_resp = self.llm.complete(
-            plan_messages,
-            tools=None,
-            prompt_version=self.prompt_version,
+        plan_resp = self._call_llm_within_budget(
+            state=state, enforcer=enforcer, messages=plan_messages, tools=None
         )
-        self._record_llm_usage(state, t_start, plan_resp)
+        if plan_resp is None:
+            return self._finalize(run_logger, state, enforcer)
+
         state.current_plan = _parse_plan_steps(plan_resp.content)
         state.reasoning_summaries.append(f"Plan: {[s.description for s in state.current_plan]}")
-        self._save_step(logger, 0, state)
+        self._save_step(run_logger, 0, state)
 
-        # Shared conversation transcript for step execution and final synthesis.
         exec_messages: list[Message] = [
             Message(
                 role="system",
@@ -57,12 +53,11 @@ class PlanExecuteAgent(BaseAgent):
             Message(role="user", content=seed_text),
         ]
 
-        # Phase 2: execute each planned step sequentially within the shared Budget.
         checkpoint_idx = 1
         for plan_step in state.current_plan:
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
                 state.stop_reason = "budget_exhausted"
-                return self._finalize(logger, state, t_start)
+                return self._finalize(run_logger, state, enforcer)
 
             exec_messages.append(
                 Message(
@@ -72,63 +67,62 @@ class PlanExecuteAgent(BaseAgent):
             )
             step_ok = self._run_single_step(
                 state=state,
+                enforcer=enforcer,
                 plan_step=plan_step,
                 checkpoint_idx=checkpoint_idx,
                 exec_messages=exec_messages,
                 tool_specs=tool_specs,
-                t_start=t_start,
             )
-            self._save_step(logger, checkpoint_idx, state)
+            self._save_step(run_logger, checkpoint_idx, state)
             checkpoint_idx += 1
 
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
                 state.stop_reason = "budget_exhausted"
-                return self._finalize(logger, state, t_start)
+                return self._finalize(run_logger, state, enforcer)
             if not step_ok:
                 plan_step.status = "failed"
 
-        # Phase 3: final report synthesis from gathered observations.
-        if state.budget_exhausted_reason() is not None:
+        if enforcer.exhaustion_reason() is not None:
             state.stop_reason = "budget_exhausted"
-            return self._finalize(logger, state, t_start)
+            return self._finalize(run_logger, state, enforcer)
 
         exec_messages.append(Message(role="user", content=SYNTHESIS_INSTRUCTIONS))
-        synth_resp = self.llm.complete(
-            exec_messages,
-            tools=None,
-            prompt_version=self.prompt_version,
+        synth_resp = self._call_llm_within_budget(
+            state=state, enforcer=enforcer, messages=exec_messages, tools=None
         )
-        self._record_llm_usage(state, t_start, synth_resp)
+        if synth_resp is None:
+            return self._finalize(run_logger, state, enforcer)
+
         state.final_report = synth_resp.content
         state.stop_reason = (
             "insufficient_evidence"
             if "insufficient_evidence" in synth_resp.content.lower()
             else "resolved"
         )
-        self._save_step(logger, checkpoint_idx, state)
-        return self._finalize(logger, state, t_start)
+        self._save_step(run_logger, checkpoint_idx, state)
+        return self._finalize(run_logger, state, enforcer)
 
     def _run_single_step(
         self,
         *,
         state: InvestigationState,
+        enforcer: BudgetEnforcer,
         plan_step: PlanStep,
         checkpoint_idx: int,
         exec_messages: list[Message],
         tool_specs: list,
-        t_start: float,
     ) -> bool:
         """Execute one plan step, allowing at most MAX_REPAIRS_PER_STEP on tool errors."""
         while True:
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
                 return False
 
-            resp = self.llm.complete(
-                exec_messages,
-                tools=tool_specs,
-                prompt_version=self.prompt_version,
+            resp = self._call_llm_within_budget(
+                state=state, enforcer=enforcer, messages=exec_messages, tools=tool_specs
             )
-            self._record_llm_usage(state, t_start, resp)
+            if resp is None:
+                return False
+
             exec_messages.append(
                 Message(
                     role="assistant",
@@ -149,10 +143,10 @@ class PlanExecuteAgent(BaseAgent):
 
             records = self._execute_tool_calls(
                 state=state,
+                enforcer=enforcer,
                 step=checkpoint_idx,
                 tool_calls=resp.tool_calls,
                 messages=exec_messages,
-                t_start=t_start,
             )
             had_failure = any(not r.ok for r in records)
             if had_failure:
@@ -175,7 +169,6 @@ class PlanExecuteAgent(BaseAgent):
 def _parse_plan_steps(raw: str) -> list[PlanStep]:
     """Parse JSON or numbered-list plan text into PlanStep objects."""
     cleaned = raw.strip()
-    # Try JSON payload first (either bare JSON or inside a fenced code block).
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
     json_candidate = fence_match.group(1) if fence_match else cleaned
     try:
@@ -187,7 +180,6 @@ def _parse_plan_steps(raw: str) -> list[PlanStep]:
     except json.JSONDecodeError:
         pass
 
-    # Fallback: extract numbered or bulleted lines.
     lines: list[str] = []
     for line in cleaned.splitlines():
         stripped = re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", line).strip()

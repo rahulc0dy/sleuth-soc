@@ -25,6 +25,7 @@ from sleuthsoc.llm.models import (
 
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
 _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+MAX_RESPONSE_BYTES = 2_000_000
 
 
 def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, base_backoff_s: float) -> float:
@@ -48,7 +49,7 @@ def _default_transport(
     base_backoff_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Send an HTTP POST JSON request with bounded retries on transient 429/5xx errors."""
+    """Send an HTTP POST JSON request with response size cap and bounded retries."""
     body = json.dumps(payload).encode("utf-8")
     req_headers = {"User-Agent": "SleuthSOC/0.0.1", **headers}
 
@@ -56,9 +57,14 @@ def _default_transport(
         req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError(
+                        f"LLM response exceeded {MAX_RESPONSE_BYTES} byte limit from {url}"
+                    )
+                return json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_body = exc.read(4096).decode("utf-8", errors="replace")
             if exc.code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
                 sleep_fn(_retry_delay_seconds(exc, attempt, base_backoff_s))
                 continue
@@ -102,9 +108,13 @@ class OpenAICompatibleClient(LLMClient):
         *,
         temperature: float | None = None,
         prompt_version: str = "v1.0.0",
+        timeout_s: float | None = None,
     ) -> LLMResponse:
         """Invoke `/chat/completions` and parse text, tool calls, and token usage."""
         eff_temp = self.temperature if temperature is None else temperature
+        eff_timeout = min(self.timeout_s, timeout_s) if timeout_s is not None else self.timeout_s
+        if eff_timeout <= 0:
+            raise TimeoutError("Investigation deadline reached before LLM call.")
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": [m.to_openai_message() for m in messages],
@@ -122,7 +132,7 @@ class OpenAICompatibleClient(LLMClient):
         }
 
         t0 = time.perf_counter()
-        raw = self._transport(self._endpoint, headers, payload, self.timeout_s)
+        raw = self._transport(self._endpoint, headers, payload, eff_timeout)
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         resp = _parse_chat_completion(raw, default_model=self.model_name)

@@ -1,8 +1,6 @@
 """Baseline A: ReAct (Reason + Act) investigation loop."""
 from __future__ import annotations
 
-import time
-
 from sleuthsoc.agents.base import BaseAgent, InvestigationRequest, format_seed_prompt
 from sleuthsoc.agents.prompts import REACT_INSTRUCTIONS, SECURITY_POLICY_PROMPT
 from sleuthsoc.llm.models import Message
@@ -16,8 +14,7 @@ class ReActAgent(BaseAgent):
 
     def run(self, request: InvestigationRequest) -> InvestigationState:
         """Run the bounded ReAct loop until resolution or budget exhaustion."""
-        t_start = time.monotonic()
-        state, logger = self._init_state(request)
+        state, enforcer, run_logger = self._init_state(request)
         messages: list[Message] = [
             Message(
                 role="system",
@@ -29,17 +26,17 @@ class ReActAgent(BaseAgent):
 
         step = 0
         while True:
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
                 state.stop_reason = "budget_exhausted"
-                self._save_step(logger, step, state)
-                return self._finalize(logger, state, t_start)
+                self._save_step(run_logger, step, state)
+                return self._finalize(run_logger, state, enforcer)
 
-            resp = self.llm.complete(
-                messages,
-                tools=tool_specs,
-                prompt_version=self.prompt_version,
+            resp = self._call_llm_within_budget(
+                state=state, enforcer=enforcer, messages=messages, tools=tool_specs
             )
-            self._record_llm_usage(state, t_start, resp)
+            if resp is None:
+                self._save_step(run_logger, step, state)
+                return self._finalize(run_logger, state, enforcer)
 
             if resp.content:
                 state.reasoning_summaries.append(resp.content)
@@ -59,19 +56,19 @@ class ReActAgent(BaseAgent):
                     if "insufficient_evidence" in resp.content.lower()
                     else "resolved"
                 )
-                self._save_step(logger, step, state)
-                return self._finalize(logger, state, t_start)
+                self._save_step(run_logger, step, state)
+                return self._finalize(run_logger, state, enforcer)
 
             self._execute_tool_calls(
                 state=state,
+                enforcer=enforcer,
                 step=step,
                 tool_calls=resp.tool_calls,
                 messages=messages,
-                t_start=t_start,
             )
-            self._save_step(logger, step, state)
+            self._save_step(run_logger, step, state)
             step += 1
 
-            if state.budget_exhausted_reason() is not None:
+            if enforcer.exhaustion_reason() is not None:
                 state.stop_reason = "budget_exhausted"
-                return self._finalize(logger, state, t_start)
+                return self._finalize(run_logger, state, enforcer)

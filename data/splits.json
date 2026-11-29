@@ -1,12 +1,12 @@
 {
   "frozen_at": "2026-11-29",
-  "toy": [
-    "toy_u17"
+  "curated": [
+    "rdp_powershell_lateral"
   ],
   "dev": [
     "dev_benign_admin",
     "dev_dns_exfil"
   ],
   "test": [],
-  "notes": "Populate test array with held-out OTRF scenarios before running Phase 7 final evaluation. Never tune prompts or utility weights on test."
+  "notes": "Add held-out OTRF scenarios to test before running frozen benchmark comparisons."
 }
