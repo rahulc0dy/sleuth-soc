@@ -1,0 +1,17 @@
+{
+  "model_name": "REPLACE_ME_IN_PHASE_1",
+  "temperature": 0.0,
+  "max_tool_calls": 15,
+  "db_path": "data/telemetry.db",
+  "base_url": "https://api.openai.com/v1",
+  "api_key_env": "LLM_API_KEY",
+  "seed": 42,
+  "prompt_version": "v1.0.0",
+  "max_rows_per_query": 100,
+  "max_total_rows": 2000,
+  "max_tokens": 100000,
+  "max_seconds": 300.0,
+  "max_window_hours": 168,
+  "query_timeout_s": 5.0,
+  "runs_dir": "runs"
+}

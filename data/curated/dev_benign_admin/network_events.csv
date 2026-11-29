@@ -1,0 +1,3 @@
+event_id,timestamp_utc,host_id,process_guid,src_ip,dst_ip,dst_port,protocol,direction,scenario_id
+n-101,2026-11-22T01:05:00Z,W05,pg-w05-001,10.0.5.10,10.0.0.50,3389,tcp,inbound,dev_benign_admin
+n-102,2026-11-22T01:06:34Z,W05,pg-w05-101,10.0.0.50,10.0.1.50,443,tcp,outbound,dev_benign_admin

@@ -1,0 +1,25 @@
+{
+  "scenario_id": "dev_benign_admin",
+  "title": "Benign Off-Hours IT-Ops Patch Check",
+  "split": "dev",
+  "task_type": "benign",
+  "source": "Curated benign scenario in data/curated/dev_benign_admin/",
+  "license": "Project internal (CC0 / MIT)",
+  "seed_alert": "After-hours RDP logon (logon_type=10) and PowerShell execution observed for account U22 on host W05 around 01:05 UTC on 2026-11-22. Determine whether this is malicious or benign maintenance.",
+  "time_window_utc": [
+    "2026-11-22T01:00:00Z",
+    "2026-11-22T01:30:00Z"
+  ],
+  "malicious_event_ids": [],
+  "key_entities": [
+    "user:U22",
+    "host:W05",
+    "ip:10.0.5.10",
+    "domain:wsus.corp.local"
+  ],
+  "expected_edges": [],
+  "mitre_techniques": [],
+  "unscored_notes": [
+    "U22 belongs to IT-Ops, logged in from internal admin jump host 10.0.5.10, ran signed local patch_check.ps1, and contacted internal WSUS server wsus.corp.local."
+  ]
+}

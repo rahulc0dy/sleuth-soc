@@ -1,0 +1,90 @@
+{
+  "scenario_id": "toy_u17",
+  "title": "Planted U17 RDP Compromise, PowerShell C2, and Lateral SMB Movement",
+  "split": "toy",
+  "task_type": "seeded",
+  "source": "Synthetic planted incident authored in data/toy/",
+  "license": "Project internal (CC0 / MIT)",
+  "seed_alert": "Investigate unusual authentication activity for account U17 on workstation W23 around 03:00 UTC on 2026-11-21. Determine whether this is benign or part of a broader incident, identify affected entities, and support every conclusion with source events.",
+  "time_window_utc": [
+    "2026-11-21T02:55:00Z",
+    "2026-11-21T03:30:00Z"
+  ],
+  "malicious_event_ids": [
+    "a-009",
+    "a-010",
+    "a-011",
+    "a-012",
+    "a-013",
+    "p-006",
+    "p-007",
+    "p-008",
+    "p-009",
+    "p-010",
+    "d-005",
+    "d-006",
+    "n-006",
+    "n-007",
+    "n-008"
+  ],
+  "key_entities": [
+    "user:U17",
+    "host:W23",
+    "host:W24",
+    "ip:203.0.113.50",
+    "ip:198.51.100.42",
+    "domain:c2-update.example.invalid",
+    "process:pg-w23-201",
+    "process:pg-w23-202",
+    "process:pg-w24-301"
+  ],
+  "expected_edges": [
+    {
+      "src": "ip:203.0.113.50",
+      "relation": "rdp_logon_to",
+      "dst": "host:W23",
+      "supporting_event_ids": ["a-009", "a-010", "a-011", "a-012", "n-006"]
+    },
+    {
+      "src": "process:pg-w23-100",
+      "relation": "spawned",
+      "dst": "process:pg-w23-201",
+      "supporting_event_ids": ["p-006"]
+    },
+    {
+      "src": "process:pg-w23-201",
+      "relation": "spawned",
+      "dst": "process:pg-w23-202",
+      "supporting_event_ids": ["p-007"]
+    },
+    {
+      "src": "process:pg-w23-202",
+      "relation": "queried_dns",
+      "dst": "domain:c2-update.example.invalid",
+      "supporting_event_ids": ["d-005"]
+    },
+    {
+      "src": "process:pg-w23-202",
+      "relation": "connected_to",
+      "dst": "ip:198.51.100.42",
+      "supporting_event_ids": ["n-007"]
+    },
+    {
+      "src": "host:W23",
+      "relation": "lateral_smb_logon_to",
+      "dst": "host:W24",
+      "supporting_event_ids": ["a-013", "n-008", "p-010"]
+    }
+  ],
+  "mitre_techniques": [
+    "T1110",
+    "T1021.001",
+    "T1059.001",
+    "T1071.001",
+    "T1021.002"
+  ],
+  "unscored_notes": [
+    "p-005 (explorer.exe) is the parent shell session created on logon; contextual, not scored as malicious.",
+    "a-004/a-005 on 2026-11-20 for U02 is an unrelated benign password typo."
+  ]
+}

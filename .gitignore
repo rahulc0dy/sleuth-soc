@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.env
+*.db
+runs/*
+!runs/.gitkeep
+data/raw/*
+!data/raw/.gitkeep

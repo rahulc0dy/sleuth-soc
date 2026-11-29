@@ -1,0 +1,56 @@
+{
+  "scenario_id": "dev_dns_exfil",
+  "title": "Suspicious DNS Staging and Encoded PowerShell Egress on W03",
+  "split": "dev",
+  "task_type": "open_ended",
+  "source": "Curated dev scenario in data/curated/dev_dns_exfil/",
+  "license": "Project internal (CC0 / MIT)",
+  "seed_alert": "Investigate workstation W03 between 14:00 UTC and 14:30 UTC on 2026-11-23 for anomalous DNS lookups or outbound connections.",
+  "time_window_utc": [
+    "2026-11-23T14:00:00Z",
+    "2026-11-23T14:30:00Z"
+  ],
+  "malicious_event_ids": [
+    "p-201",
+    "p-202",
+    "p-203",
+    "d-201",
+    "n-201"
+  ],
+  "key_entities": [
+    "user:U03",
+    "host:W03",
+    "domain:stage1.bad-exfil.invalid",
+    "ip:198.51.100.99",
+    "process:pg-w03-401",
+    "process:pg-w03-402"
+  ],
+  "expected_edges": [
+    {
+      "src": "process:pg-w03-400",
+      "relation": "spawned",
+      "dst": "process:pg-w03-401",
+      "supporting_event_ids": ["p-202"]
+    },
+    {
+      "src": "process:pg-w03-401",
+      "relation": "queried_dns",
+      "dst": "domain:stage1.bad-exfil.invalid",
+      "supporting_event_ids": ["d-201"]
+    },
+    {
+      "src": "process:pg-w03-402",
+      "relation": "connected_to",
+      "dst": "ip:198.51.100.99",
+      "supporting_event_ids": ["n-201"]
+    }
+  ],
+  "mitre_techniques": [
+    "T1059.001",
+    "T1059.003",
+    "T1071.001"
+  ],
+  "unscored_notes": [
+    "a-201 is U03's normal interactive morning/afternoon workstation logon and is not scored as malicious."
+  ]
+}

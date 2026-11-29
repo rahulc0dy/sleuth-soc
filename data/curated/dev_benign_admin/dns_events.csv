@@ -1,0 +1,2 @@
+event_id,timestamp_utc,host_id,process_guid,domain,record_type,resolved_ip,scenario_id
+d-101,2026-11-22T01:06:32Z,W05,pg-w05-101,wsus.corp.local,A,10.0.1.50,dev_benign_admin

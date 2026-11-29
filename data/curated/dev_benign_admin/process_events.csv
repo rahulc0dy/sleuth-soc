@@ -1,0 +1,3 @@
+event_id,timestamp_utc,host_id,user_id,process_guid,parent_process_guid,process_name,command_line,scenario_id
+p-101,2026-11-22T01:05:20Z,W05,U22,pg-w05-100,pg-w05-001,powershell.exe,powershell.exe -File C:\Admin\patch_check.ps1,dev_benign_admin
+p-102,2026-11-22T01:06:30Z,W05,U22,pg-w05-101,pg-w05-100,wuauclt.exe,wuauclt.exe /detectnow,dev_benign_admin

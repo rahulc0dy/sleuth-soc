@@ -1,0 +1,2 @@
+event_id,timestamp_utc,host_id,process_guid,domain,record_type,resolved_ip,scenario_id
+d-201,2026-11-23T14:11:32Z,W03,pg-w03-401,stage1.bad-exfil.invalid,A,198.51.100.99,dev_dns_exfil

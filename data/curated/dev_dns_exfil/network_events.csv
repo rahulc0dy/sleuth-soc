@@ -1,0 +1,2 @@
+event_id,timestamp_utc,host_id,process_guid,src_ip,dst_ip,dst_port,protocol,direction,scenario_id
+n-201,2026-11-23T14:12:15Z,W03,pg-w03-402,10.0.0.13,198.51.100.99,443,tcp,outbound,dev_dns_exfil
