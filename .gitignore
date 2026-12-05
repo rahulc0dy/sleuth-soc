@@ -8,3 +8,8 @@ runs/*
 !runs/.gitkeep
 data/raw/*
 !data/raw/.gitkeep
+*.db.ingest.json
+data/lab/*/build/
+data/alerts.jsonl
+data/*.ocsf.jsonl
+data/lab/*/raw/
