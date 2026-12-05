@@ -1,0 +1,71 @@
+# SleuthSOC with a local model, so no log data leaves the machine.
+#
+#   docker compose up -d                       API + web UI on http://127.0.0.1:8000, Ollama
+#   docker compose exec ollama ollama pull qwen3:8b    once, to download the local model
+#   docker compose --profile demo up -d        also a demo SIEM (OpenSearch with Wazuh-shaped
+#                                              toy data) and a poller that triages its alerts
+#
+# The demo data is the synthetic toy set. See docs/deploy.md for a real Wazuh indexer.
+
+services:
+  api:
+    build: .
+    image: sleuthsoc:local
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      SLEUTHSOC_API_TOKEN: ${SLEUTHSOC_API_TOKEN:-}
+    volumes:
+      - ./runs:/app/runs
+      - ./cases:/app/cases
+    depends_on:
+      - ollama
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    # Uncomment for an NVIDIA GPU:
+    # deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
+
+  demo-siem:
+    profiles: ["demo"]
+    image: opensearchproject/opensearch:2.19.1
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      retries: 30
+
+  demo-seed:
+    profiles: ["demo"]
+    image: sleuthsoc:local
+    command: ["python", "scripts/seed_demo_siem.py", "--url", "http://demo-siem:9200"]
+    depends_on:
+      demo-siem:
+        condition: service_healthy
+    restart: "no"
+
+  poller:
+    profiles: ["demo"]
+    image: sleuthsoc:local
+    command: ["sleuthsoc-poll", "--siem", "--config", "config.demo.json", "--start", "2026-11-01T00:00:00Z",
+              "--interval", "60", "--max-per-poll", "3"]
+    environment:
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+    volumes:
+      - ./runs:/app/runs
+      - ./cases:/app/cases
+    depends_on:
+      demo-seed:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_started
+
+volumes:
+  ollama:

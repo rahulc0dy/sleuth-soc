@@ -11,8 +11,11 @@ every step:
 * Otherwise the investigation is still open.
 
 "Independent evidence" means at least ``min_records`` distinct source records
-drawn from at least ``min_tables`` distinct telemetry tables, so a single noisy
-source cannot settle a case on its own.
+drawn from at least ``min_tables`` distinct sources, so a single noisy source
+cannot settle a case on its own. Organisation context (asset inventory,
+allowlists, past cases) can count as one of those sources, but at least one
+supporting record must be telemetry: context says what is expected, only
+telemetry shows what happened.
 """
 from __future__ import annotations
 
@@ -21,6 +24,8 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from sleuthsoc.state.models import Hypothesis, InvestigationState
+
+_CONTEXT_TABLE_PREFIX = "context_"
 
 ResolutionStatus = Literal["open", "resolved", "conflict"]
 
@@ -96,6 +101,18 @@ def assess_resolution(
             supporting_record_count=len(records),
             supporting_table_count=len(tables),
             reason=f"{leader.hypothesis_id} also has contradicting evidence.",
+        )
+    if tables and not any(not t.startswith(_CONTEXT_TABLE_PREFIX) for t in tables):
+        return ResolutionAssessment(
+            status="open",
+            leading_hypothesis_id=leader.hypothesis_id,
+            supported_hypothesis_ids=supported_ids,
+            supporting_record_count=len(records),
+            supporting_table_count=len(tables),
+            reason=(
+                f"{leader.hypothesis_id} is supported only by organisation context; "
+                "confirm it with at least one telemetry record."
+            ),
         )
     if len(records) < min_records or len(tables) < min_tables:
         return ResolutionAssessment(

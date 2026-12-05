@@ -4,7 +4,7 @@ Every agent shares the same base security policy so baseline comparisons
 reflect agent architecture rather than prompt advantages.
 """
 
-PROMPT_VERSION = "v1.1.0"
+PROMPT_VERSION = "v1.2.0"
 
 SECURITY_POLICY_PROMPT = """You are SleuthSOC, a defensive cyber threat investigation agent operating over an offline, read-only telemetry database.
 
@@ -27,7 +27,10 @@ REACT_INSTRUCTIONS = """Work iteratively:
   2. Affected Entities
   3. Timeline
   4. Assessment & Competing Explanations
-  5. Missing Evidence / Recommended Analyst Follow-up"""
+  5. Missing Evidence / Recommended Analyst Follow-up
+
+End the report with one line in exactly this form:
+VERDICT: disposition=<true_positive|benign_true_positive|false_positive|undetermined> confidence=<high|medium|low> escalate=<yes|no>"""
 
 PLANNER_INSTRUCTIONS = """Produce a concise, numbered investigation plan of 2 to 6 concrete steps before running any tools.
 Return ONLY a JSON object of the form:
@@ -42,4 +45,7 @@ SYNTHESIS_INSTRUCTIONS = """All plan steps are finished. Using ONLY the observat
 2. Affected Entities
 3. Timeline
 4. Assessment & Competing Explanations
-5. Missing Evidence / Recommended Analyst Follow-up"""
+5. Missing Evidence / Recommended Analyst Follow-up
+
+End the report with one line in exactly this form:
+VERDICT: disposition=<true_positive|benign_true_positive|false_positive|undetermined> confidence=<high|medium|low> escalate=<yes|no>"""

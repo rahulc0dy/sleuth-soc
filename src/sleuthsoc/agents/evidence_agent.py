@@ -9,7 +9,6 @@ from sleuthsoc.agents.base import (
     BaseAgent,
     EventSink,
     InvestigationRequest,
-    format_seed_prompt,
 )
 from sleuthsoc.agents.prompts import PROMPT_VERSION, SECURITY_POLICY_PROMPT
 from sleuthsoc.agents.utility import (
@@ -79,6 +78,8 @@ Two valid JSON actions:
 {
   "action": "conclude",
   "stop_reason": "resolved" | "insufficient_evidence" | "escalate",
+  "disposition": "true_positive" | "benign_true_positive" | "false_positive" | "undetermined",
+  "confidence": "high" | "medium" | "low",
   "reasoning": "final summary",
   "hypotheses": [{"hypothesis_id": "H1", "statement": "..."}],
   "hypothesis_updates": [...],
@@ -108,7 +109,14 @@ Two valid JSON actions:
   ]
 }
 
+Dispositions: "true_positive" = malicious or unauthorised activity; "benign_true_positive" = the rule
+fired correctly on authorised activity (admin work, approved tooling); "false_positive" = the rule matched
+something it should not have; "undetermined" = the evidence cannot decide. Code checks your disposition
+against the verified claims and may downgrade it or escalate.
+
 IMPORTANT:
+- Context tools (assets, identities, allowlist, runbooks, past cases, threat intel) describe what is
+  expected. An allowlist match or a benign past case is not proof: confirm the telemetry fits it.
 - Use "escalate" when evidence supports competing explanations (e.g. both benign and malicious) or
   when the potential impact requires a human decision. Escalating is a correct outcome, not a failure.
 - When a "Resolution check" notice says the ledger already supports one hypothesis, conclude unless a
@@ -177,6 +185,10 @@ class EvidenceGroundedAgent(BaseAgent):
         graph = InvestigationGraph(default_environment_id=request.scenario_id or "default")
         self.last_graph = graph
         self.last_report = None
+        if self.use_ledger:
+            for prefetched in self._prefetched:
+                ledger.ingest_tool_result(prefetched)
+                graph.ingest_rows(prefetched.rows, query_id=prefetched.query_id)
 
         tool_catalog = _format_tool_catalog(self.registry.specs())
         messages: list[Message] = [
@@ -188,7 +200,7 @@ class EvidenceGroundedAgent(BaseAgent):
                     f"{tool_catalog}"
                 ),
             ),
-            Message(role="user", content=format_seed_prompt(request)),
+            Message(role="user", content=self._seed_prompt(request)),
         ]
 
         proposed_claims: list[AtomicClaim] = []
@@ -274,6 +286,12 @@ class EvidenceGroundedAgent(BaseAgent):
                 self._apply_conclusion_stop_reason(
                     state, str(decision.get("stop_reason") or "resolved"), final_turn=final_turn
                 )
+                state.model_disposition = _choice(
+                    decision.get("disposition"),
+                    ("true_positive", "benign_true_positive", "false_positive", "undetermined"),
+                )
+                state.model_confidence = _choice(decision.get("confidence"), ("high", "medium", "low"))
+                state.conclusion_summary = str(decision.get("reasoning") or "")[:2000] or None
                 proposed_claims = _parse_claims(decision.get("confirmed_claims"))
                 proposed_attack = decision.get("attack_mappings")
                 missing_evidence = [str(x) for x in (decision.get("missing_evidence") or [])]
@@ -676,6 +694,11 @@ class EvidenceGroundedAgent(BaseAgent):
             recommended_followup=recommended_followup,
             graph=graph if self.use_ledger else None,
         )
+
+
+def _choice(value: Any, allowed: tuple[str, ...]) -> str | None:
+    text = str(value or "").strip().lower()
+    return text if text in allowed else None
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:

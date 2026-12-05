@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -26,7 +27,8 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from sleuthsoc.config import load_config
 from sleuthsoc.service import InvestigationService, NotFoundError, StartInvestigation
@@ -51,7 +53,8 @@ def _error(status_code: int, message: str, detail: Any = None) -> JSONResponse:
 
 
 def create_app(service: InvestigationService, *, api_token: str | None = None,
-               cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS) -> Starlette:
+               cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS,
+               static_dir: str | Path | None = None) -> Starlette:
     """Build the ASGI app. Pass a service so tests can inject a fake LLM."""
 
     async def health(request: Request) -> Response:
@@ -157,8 +160,26 @@ def create_app(service: InvestigationService, *, api_token: str | None = None,
         except NotFoundError as exc:
             return _error(404, str(exc))
 
+    async def run_audit(request: Request) -> Response:
+        try:
+            return _json(await run_in_threadpool(service.verify_run_audit, request.path_params["run_id"]))
+        except NotFoundError as exc:
+            return _error(404, str(exc))
+
+    async def cases(request: Request) -> Response:
+        return _json(await run_in_threadpool(service.list_cases))
+
+    async def case(request: Request) -> Response:
+        try:
+            return _json(await run_in_threadpool(service.get_case, request.path_params["alert_id"]))
+        except NotFoundError as exc:
+            return _error(404, str(exc))
+
     routes = [
         Route("/api/health", health),
+        Route("/api/cases", cases),
+        Route("/api/cases/{alert_id}", case),
+        Route("/api/runs/{run_id}/audit", run_audit),
         Route("/api/scenarios", scenarios),
         Route("/api/alerts", alerts),
         Route("/api/investigations", start_investigation, methods=["POST"]),
@@ -201,6 +222,9 @@ def create_app(service: InvestigationService, *, api_token: str | None = None,
         ),
         Middleware(_TokenAuth),
     ]
+    if static_dir is not None and Path(static_dir).is_dir():
+        # The built React UI (web/dist). API routes above take precedence.
+        routes.append(Mount("/", app=StaticFiles(directory=str(static_dir), html=True), name="ui"))
     return Starlette(routes=routes, middleware=middleware)
 
 
@@ -210,15 +234,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--alerts", default="data/alerts.jsonl")
+    parser.add_argument("--db", default=None, help="Telemetry database (default: config db_path)")
+    parser.add_argument("--static", default="web/dist", help="Built web UI to serve at / (if present)")
     args = parser.parse_args(argv)
 
     import uvicorn
 
     cfg = load_config(args.config)
-    service = InvestigationService(cfg, alerts_path=args.alerts)
+    service = InvestigationService(cfg, alerts_path=args.alerts, db_path=args.db)
     origins_env = os.environ.get("SLEUTHSOC_CORS_ORIGINS")
     origins = tuple(o.strip() for o in origins_env.split(",") if o.strip()) if origins_env else DEFAULT_CORS_ORIGINS
-    app = create_app(service, api_token=os.environ.get("SLEUTHSOC_API_TOKEN"), cors_origins=origins)
+    app = create_app(
+        service, api_token=os.environ.get("SLEUTHSOC_API_TOKEN"), cors_origins=origins, static_dir=args.static
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 

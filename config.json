@@ -1,13 +1,15 @@
 {
   "model_name": "google/gemma-4-31b-it:free",
-  "fallback_models": ["nvidia/nemotron-3-ultra-550b-a55b:free"],
+  "fallback_models": [
+    "nvidia/nemotron-3-ultra-550b-a55b:free"
+  ],
   "temperature": 0.0,
   "max_tool_calls": 15,
   "db_path": "data/telemetry.db",
   "base_url": "https://openrouter.ai/api/v1",
   "api_key_env": "LLM_API_KEY",
   "seed": 42,
-  "prompt_version": "v1.1.0",
+  "prompt_version": "v1.2.0",
   "max_rows_per_query": 100,
   "max_total_rows": 2000,
   "max_tokens": 100000,

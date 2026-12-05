@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from sleuthsoc.agents.base import BaseAgent, InvestigationRequest, format_seed_prompt
+from sleuthsoc.agents.base import BaseAgent, InvestigationRequest
 from sleuthsoc.agents.prompts import (
     PLANNER_INSTRUCTIONS,
     SECURITY_POLICY_PROMPT,
@@ -25,7 +25,7 @@ class PlanExecuteAgent(BaseAgent):
     def run(self, request: InvestigationRequest) -> InvestigationState:
         """Plan, execute each step within the shared budget, and synthesize a report."""
         state, enforcer, run_logger = self._init_state(request)
-        seed_text = format_seed_prompt(request)
+        seed_text = self._seed_prompt(request)
         tool_specs = self.registry.specs()
 
         plan_messages = [

@@ -31,3 +31,39 @@ jobs:
 
       - name: Rebuild telemetry database from source files
         run: uv run python scripts/build_data.py --db /tmp/telemetry.db
+
+      - name: Evaluation smoke test (toy set, fake model; checks the pipeline, not quality)
+        run: uv run sleuthsoc-eval smoke --out /tmp/eval-smoke
+
+      - name: Upload smoke evaluation report
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-smoke-report
+          path: /tmp/eval-smoke/report.md
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t sleuthsoc:ci .
+      - name: Smoke-test the API in the image
+        run: |
+          docker run -d --name sleuthsoc -p 127.0.0.1:8000:8000 sleuthsoc:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/api/health && break; sleep 1; done
+          curl -fs http://127.0.0.1:8000/api/health
+          curl -fs http://127.0.0.1:8000/ | grep -q '<div id="root">'
+          docker rm -f sleuthsoc

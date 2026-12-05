@@ -22,6 +22,7 @@ class Budget(BaseModel):
     max_rows: int = Field(default=2000, ge=1)
     max_tokens: int = Field(default=100000, ge=1)
     max_seconds: float = Field(default=300.0, gt=0.0)
+    max_cost_usd: float | None = Field(default=None, gt=0.0)
 
     @classmethod
     def from_config(cls, config: Config) -> Budget:
@@ -31,6 +32,7 @@ class Budget(BaseModel):
             max_rows=config.max_total_rows,
             max_tokens=config.max_tokens,
             max_seconds=config.max_seconds,
+            max_cost_usd=config.max_cost_usd,
         )
 
 
@@ -191,7 +193,7 @@ class ToolCallRecord(BaseModel):
 class InvestigationState(BaseModel):
     """Serialisable, versioned snapshot of an ongoing or completed investigation."""
 
-    schema_version: str = "1.2.0"
+    schema_version: str = "1.3.0"
     investigation_id: str = Field(min_length=1)
     run_id: str | None = None
     agent_name: str = Field(min_length=1)
@@ -215,6 +217,10 @@ class InvestigationState(BaseModel):
     stop_detail: str | None = None
     # Latest deterministic resolution check: "open" | "resolved" | "conflict".
     resolution_status: str | None = None
+    # What the model proposed when it concluded; code checks it (see report.verdict).
+    model_disposition: str | None = None
+    model_confidence: str | None = None
+    conclusion_summary: str | None = None
 
     def budget_exhausted_reason(self) -> str | None:
         """Return a human-readable reason if any budget cap is reached, else None."""

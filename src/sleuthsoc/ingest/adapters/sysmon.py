@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from sleuthsoc.ingest.adapters.wazuh import flatten_wazuh_windows, is_wazuh_windows
 from sleuthsoc.ingest.models import AuthEvent, DnsEvent, NetworkEvent, ProcessEvent
 
 _IP_RE = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
@@ -56,13 +57,17 @@ def _trim_fraction(raw: str) -> str:
 
 
 def _extract_event_fields(record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Flatten common OTRF/Mordor, Winlogbeat, and Windows EVTX-JSON shapes."""
+    """Flatten common OTRF/Mordor, Winlogbeat/Elastic Agent, Wazuh, and Windows EVTX-JSON shapes."""
+    if is_wazuh_windows(record):
+        return flatten_wazuh_windows(record)
     if "winlog" in record and isinstance(record["winlog"], dict):
         wl = record["winlog"]
         ev_id = int(wl.get("event_id") or record.get("EventID") or 0)
         flat = dict(wl.get("event_data") or {})
-        flat.setdefault("Computer", wl.get("computer_name") or record.get("host", {}).get("name"))
+        flat.setdefault("Computer", wl.get("computer_name") or (record.get("host") or {}).get("name"))
         flat.setdefault("@timestamp", record.get("@timestamp"))
+        if wl.get("record_id") is not None:
+            flat.setdefault("EventRecordID", wl.get("record_id"))
         return ev_id, flat
 
     if "Event" in record and isinstance(record["Event"], dict):

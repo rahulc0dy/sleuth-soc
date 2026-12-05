@@ -38,11 +38,29 @@ class Alert(BaseModel):
     last_seen_utc: str
     host_id: str | None = None
     user_id: str | None = None
-    source_table: str
-    source_record_ids: list[str]
+    source_table: str = ""
+    source_record_ids: list[str] = Field(default_factory=list)
     scenario_id: str | None = None
     environment_id: str | None = None
     summary: str = ""
+    # Where the alert came from: "sigma" (generated here), "wazuh", "elastic" or "jsonl".
+    origin: str = "sigma"
+    # The SIEM's own alert ID, for linking back and de-duplication.
+    external_id: str | None = None
+    src_ip: str | None = None
+    process_name: str | None = None
+    command_line: str | None = None
+
+    def entity_keys(self) -> list[str]:
+        """Entities named in the alert, as ``type:value`` keys."""
+        keys = []
+        if self.host_id:
+            keys.append(f"host:{self.host_id}")
+        if self.user_id:
+            keys.append(f"user:{self.user_id}")
+        if self.src_ip:
+            keys.append(f"ip:{self.src_ip}")
+        return keys
 
     def seed_alert_text(self) -> str:
         """Natural-language objective handed to the investigation agent."""
@@ -234,6 +252,9 @@ def generate_alerts(
                 scenario_id=row.get("scenario_id"),
                 environment_id=row.get("environment_id"),
                 summary=_summary(table, row),
+                src_ip=row.get("src_ip"),
+                process_name=row.get("process_name"),
+                command_line=row.get("command_line"),
             )
             open_groups[key] = alert
             alerts.append(alert)

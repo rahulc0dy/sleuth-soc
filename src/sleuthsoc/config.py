@@ -2,8 +2,33 @@
 import json
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+class PriceConfig(BaseModel):
+    """USD per million tokens for one model."""
+
+    prompt: float = Field(ge=0.0)
+    completion: float = Field(ge=0.0)
+
+
+class SiemConfig(BaseModel):
+    """Read-only connection to a SIEM's search API (Wazuh indexer, OpenSearch or Elasticsearch)."""
+
+    kind: Literal["wazuh", "elastic"] = "wazuh"
+    url: str = "https://localhost:9200"
+    username_env: str | None = "SIEM_USERNAME"
+    password_env: str | None = "SIEM_PASSWORD"
+    api_key_env: str | None = None
+    # Path to a CA bundle for a self-signed indexer certificate. TLS is always verified.
+    ca_cert: str | None = None
+    alert_index: str | None = None
+    event_index: str | None = None
+    timeout_s: float = Field(default=15.0, gt=0.0)
+    max_events_per_case: int = Field(default=20000, ge=1, le=200000)
+    min_rule_level: int = Field(default=7, ge=0, le=16)
 
 
 class Config(BaseModel):
@@ -31,6 +56,18 @@ class Config(BaseModel):
     max_window_hours: int = Field(default=168, ge=1)
     query_timeout_s: float = Field(default=5.0, gt=0.0)
     runs_dir: str = "runs"
+
+    # Organisation context (assets, identities, allowlist, runbooks, past cases, threat intel).
+    context_dir: str | None = None
+    # Context lookups code runs on the alert's entities before step 0 (all agents alike).
+    prefetch_context: bool = True
+    # Where reports for each triaged alert are written (Markdown + JSON).
+    cases_dir: str = "cases"
+    # USD per 1M tokens per model. Unknown models are costed as unknown, not zero.
+    pricing: dict[str, PriceConfig] = Field(default_factory=dict)
+    # Per-alert dollar cap; None means no cap. Checked before each model call when prices are known.
+    max_cost_usd: float | None = Field(default=None, gt=0.0)
+    siem: SiemConfig | None = None
 
     # Optional attribution headers recommended by OpenRouter; ignored by other providers.
     app_name: str | None = "SleuthSOC"

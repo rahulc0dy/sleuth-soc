@@ -1,0 +1,7 @@
+host_id,ip,owner,role,criticality,os,tags,notes
+W03,10.0.3.15,Chen Wei,workstation,medium,Windows 11,engineering,
+W05,10.0.0.50,IT-Ops,admin workstation,high,Windows 11,it-ops;patching,Patched from the admin jump host
+W23,10.0.2.23,Dana Ortiz,workstation,medium,Windows 10,hr,
+W24,10.0.2.24,Finance shared,file server,high,Windows Server 2019,finance;file-share,Holds payroll exports
+JUMP01,10.0.5.10,IT-Ops,admin jump host,high,Windows Server 2022,it-ops;jump-host,Only IT-Ops admins may log on
+WSUS01,10.0.1.50,IT-Ops,patch server,medium,Windows Server 2019,it-ops;patching,wsus.corp.local

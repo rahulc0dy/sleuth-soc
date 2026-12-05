@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sleuthsoc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Evidence-grounded cyber threat investigation agent with verified, citable reports"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,11 @@ dev = ["pytest>=7"]
 [project.scripts]
 sleuthsoc = "sleuthsoc.cli:main"
 sleuthsoc-api = "sleuthsoc.api.app:main"
+sleuthsoc-triage = "sleuthsoc.triage_cli:triage_main"
+sleuthsoc-poll = "sleuthsoc.triage_cli:poll_main"
+sleuthsoc-eval = "sleuthsoc.eval.cli:main"
+sleuthsoc-mcp = "sleuthsoc.mcp.server:main"
+sleuthsoc-shadow = "sleuthsoc.shadow.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

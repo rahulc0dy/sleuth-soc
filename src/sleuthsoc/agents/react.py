@@ -1,7 +1,7 @@
 """Baseline A: ReAct (Reason + Act) investigation loop."""
 from __future__ import annotations
 
-from sleuthsoc.agents.base import BaseAgent, InvestigationRequest, format_seed_prompt
+from sleuthsoc.agents.base import BaseAgent, InvestigationRequest
 from sleuthsoc.agents.prompts import REACT_INSTRUCTIONS, SECURITY_POLICY_PROMPT
 from sleuthsoc.llm.models import Message
 from sleuthsoc.state.models import InvestigationState
@@ -20,7 +20,7 @@ class ReActAgent(BaseAgent):
                 role="system",
                 content=f"{SECURITY_POLICY_PROMPT}\n\n{REACT_INSTRUCTIONS}",
             ),
-            Message(role="user", content=format_seed_prompt(request)),
+            Message(role="user", content=self._seed_prompt(request)),
         ]
         tool_specs = self.registry.specs()
 

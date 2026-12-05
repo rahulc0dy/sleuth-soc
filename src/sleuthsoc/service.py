@@ -9,6 +9,7 @@ directly and reused by a future frontend or MCP server.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import uuid
@@ -20,20 +21,24 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from sleuthsoc.agents.base import AgentEvent, BaseAgent, EventSink, InvestigationRequest
-from sleuthsoc.agents.evidence_agent import EvidenceGroundedAgent
-from sleuthsoc.agents.plan_execute import PlanExecuteAgent
-from sleuthsoc.agents.react import ReActAgent
+from sleuthsoc.agents.base import AgentEvent, InvestigationRequest
+from sleuthsoc.cases.sinks import CasePayload, CaseSink, FileCaseSink
 from sleuthsoc.config import Config
+from sleuthsoc.context.store import CONTEXT_PREFIX, ContextStore
 from sleuthsoc.detection.alerts import Alert, read_alerts_jsonl
 from sleuthsoc.ingest.pipeline import load_ground_truth
 from sleuthsoc.llm.client import create_llm_client
 from sleuthsoc.llm.models import LLMClient
-from sleuthsoc.state.models import Budget, InvestigationState
-from sleuthsoc.tools.audit import AuditLogger
+from sleuthsoc.tools.audit import verify_audit_file
 from sleuthsoc.tools.backend import CANONICAL_TABLES, SQLiteBackend
-from sleuthsoc.tools.registry import build_default_registry
-from sleuthsoc.tools.telemetry import TelemetryToolbox
+from sleuthsoc.triage import (  # noqa: F401  (build_agent, write_audit_log re-exported for callers)
+    build_agent,
+    request_for_alert,
+    run_investigation,
+    write_audit_log,
+)
+
+logger = logging.getLogger("sleuthsoc.service")
 
 AgentName = Literal["evidence_grounded", "react", "plan_execute"]
 JobStatus = Literal["queued", "running", "finished", "failed"]
@@ -52,6 +57,8 @@ class StartInvestigation(BaseModel):
     alert_id: str | None = None
     seed_alert: str | None = Field(default=None, max_length=4000)
     time_window: tuple[str, str] | None = None
+    # Turn off context tools and prefetch (for comparisons).
+    use_context: bool = True
 
     @model_validator(mode="after")
     def _one_source(self) -> StartInvestigation:
@@ -72,6 +79,7 @@ class JobInfo(BaseModel):
     stop_reason: str | None = None
     error: str | None = None
     event_count: int = 0
+    verdict: dict[str, Any] | None = None
 
 
 @dataclass
@@ -82,48 +90,6 @@ class _Job:
 
 
 LLMFactory = Callable[[Config], LLMClient]
-
-
-def build_agent(
-    config: Config,
-    agent: AgentName,
-    *,
-    db_path: str | Path,
-    llm: LLMClient,
-    audit_logger: AuditLogger | None = None,
-    event_sink: EventSink | None = None,
-    runs_dir: str | Path | None = None,
-) -> BaseAgent:
-    """Construct an agent with the shared tool registry, budget and run logging."""
-    toolbox = TelemetryToolbox(
-        db_path,
-        max_rows_per_query=config.max_rows_per_query,
-        max_window_hours=config.max_window_hours,
-        query_timeout_s=config.query_timeout_s,
-    )
-    registry = build_default_registry(toolbox, audit_logger=audit_logger or AuditLogger())
-    kwargs: dict[str, Any] = {
-        "llm": llm,
-        "registry": registry,
-        "budget": Budget.from_config(config),
-        "runs_dir": str(runs_dir if runs_dir is not None else config.runs_dir),
-        "event_sink": event_sink,
-    }
-    if agent == "react":
-        return ReActAgent(**kwargs)
-    if agent == "plan_execute":
-        return PlanExecuteAgent(**kwargs)
-    return EvidenceGroundedAgent(**kwargs)
-
-
-def write_audit_log(runs_dir: str | Path, state: InvestigationState, audit_logger: AuditLogger) -> None:
-    if not state.run_id:
-        return
-    path = Path(runs_dir) / state.run_id / "audit.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "\n".join(e.model_dump_json() for e in audit_logger.entries) + "\n", encoding="utf-8"
-    )
 
 
 class InvestigationService:
@@ -138,6 +104,8 @@ class InvestigationService:
         alerts_path: str | Path | None = "data/alerts.jsonl",
         llm_factory: LLMFactory | None = None,
         max_concurrent_jobs: int = 1,
+        context: ContextStore | None = None,
+        sinks: list[CaseSink] | None = None,
     ) -> None:
         self.config = config
         self.db_path = Path(db_path or config.db_path)
@@ -148,6 +116,10 @@ class InvestigationService:
         self._jobs: dict[str, _Job] = {}
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(max_concurrent_jobs)
+        if context is None and config.context_dir and Path(config.context_dir).is_dir():
+            context = ContextStore.from_dir(config.context_dir)
+        self.context = context
+        self.sinks = sinks if sinks is not None else [FileCaseSink(config.cases_dir)]
 
     # ------------------------------------------------------------------ catalog
 
@@ -159,6 +131,9 @@ class InvestigationService:
             "db_path": str(self.db_path),
             "db_exists": self.db_path.exists(),
             "runs_dir": str(self.runs_dir),
+            "context": self.context.summary() if self.context else None,
+            "prefetch_context": self.config.prefetch_context,
+            "autonomy_level": "L1: investigate and recommend; a human decides and acts",
         }
 
     def list_scenarios(self) -> list[dict[str, Any]]:
@@ -205,18 +180,19 @@ class InvestigationService:
             )
         if req.alert_id:
             alert = self.get_alert(req.alert_id)
-            return InvestigationRequest(
-                investigation_id=alert.alert_id,
-                seed_alert=alert.seed_alert_text(),
-                time_window=req.time_window or alert.investigation_window(),
-                scenario_id=alert.scenario_id or alert.alert_id,
-            )
+            request = request_for_alert(alert, use_context=self._use_context(req))
+            if req.time_window:
+                request.time_window = req.time_window
+            return request
         return InvestigationRequest(
             investigation_id="adhoc",
             seed_alert=str(req.seed_alert),
             time_window=req.time_window,
             scenario_id="adhoc",
         )
+
+    def _use_context(self, req: StartInvestigation) -> bool:
+        return self.context is not None and self.config.prefetch_context and req.use_context
 
     def start(self, req: StartInvestigation) -> JobInfo:
         """Validate, then run the investigation on a background thread."""
@@ -255,23 +231,39 @@ class InvestigationService:
             with job.condition:
                 job.info.status = "running"
                 job.condition.notify_all()
-            audit = AuditLogger()
             try:
-                agent = build_agent(
+                alert = Alert.model_validate(request.alert) if request.alert else None
+                use_context = bool(request.prefetch) or (alert is None and self.context is not None)
+                ctx = None
+                if self.context is not None and use_context:
+                    ctx = self.context.view(alert.timestamp_utc if alert else None)
+                outcome = run_investigation(
                     self.config,
-                    agent_name,
+                    request,
                     db_path=self.db_path,
                     llm=llm,
-                    audit_logger=audit,
+                    agent=agent_name,
+                    context=ctx,
                     event_sink=lambda ev: self._record(job, ev),
                     runs_dir=self.runs_dir,
+                    alert_entities=alert.entity_keys() if alert else (),
                 )
-                state = agent.run(request)
-                write_audit_log(self.runs_dir, state, audit)
                 self._persist_events(job)
+                if alert is not None:
+                    payload = CasePayload(
+                        alert=alert.model_dump(mode="json"),
+                        verdict=outcome.verdict,
+                        report_markdown=outcome.report_markdown,
+                    )
+                    for sink in self.sinks:
+                        try:
+                            sink.publish(payload)
+                        except Exception:
+                            logger.exception("Case sink %s failed", sink.name)
                 with job.condition:
                     job.info.status = "finished"
-                    job.info.stop_reason = state.stop_reason
+                    job.info.stop_reason = outcome.state.stop_reason
+                    job.info.verdict = outcome.verdict.model_dump(mode="json")
             except Exception as exc:  # reported to the client, never swallowed
                 with job.condition:
                     job.info.status = "failed"
@@ -338,6 +330,8 @@ class InvestigationService:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             final_path = meta_path.parent / "final_state.json"
             final = json.loads(final_path.read_text(encoding="utf-8")) if final_path.exists() else {}
+            verdict_path = meta_path.parent / "verdict.json"
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8")) if verdict_path.exists() else {}
             out.append(
                 {
                     "run_id": meta_path.parent.name,
@@ -346,6 +340,9 @@ class InvestigationService:
                     "scenario_id": meta.get("scenario_id"),
                     "model_name": meta.get("model_name"),
                     "stop_reason": final.get("stop_reason"),
+                    "disposition": verdict.get("disposition"),
+                    "confidence": verdict.get("confidence"),
+                    "escalate": verdict.get("escalate"),
                     "complete": final_path.exists(),
                 }
             )
@@ -370,10 +367,75 @@ class InvestigationService:
             "meta": _json("meta.json"),
             "final_state": _json("final_state.json"),
             "report": _json("report.json"),
+            "verdict": _json("verdict.json"),
             "report_markdown": report_md.read_text(encoding="utf-8") if report_md.exists() else None,
             "llm_calls": _jsonl("llm_calls.jsonl"),
             "events": _jsonl("events.jsonl"),
             "steps": sorted(p.name for p in rdir.glob("step_*.json")),
+        }
+
+    def verify_run_audit(self, run_id: str) -> dict[str, Any]:
+        """Check the run's hash-chained audit log against the head recorded in its verdict."""
+        rdir = self._run_dir(run_id)
+        audit_path = rdir / "audit.jsonl"
+        if not audit_path.exists():
+            raise NotFoundError(f"Run {run_id!r} has no audit log")
+        verdict_path = rdir / "verdict.json"
+        expected = None
+        if verdict_path.exists():
+            expected = json.loads(verdict_path.read_text(encoding="utf-8")).get("audit_head")
+        ok, detail = verify_audit_file(audit_path, expected)
+        return {"run_id": rdir.name, "intact": ok, "detail": detail, "expected_head": expected}
+
+    # ------------------------------------------------------------------ cases
+
+    @property
+    def cases_dir(self) -> Path:
+        return Path(self.config.cases_dir)
+
+    def list_cases(self) -> list[dict[str, Any]]:
+        if not self.cases_dir.exists():
+            return []
+        out = []
+        for vpath in self.cases_dir.glob("*/verdict.json"):
+            v = json.loads(vpath.read_text(encoding="utf-8"))
+            alert_path = vpath.parent / "alert.json"
+            alert = json.loads(alert_path.read_text(encoding="utf-8")) if alert_path.exists() else {}
+            out.append(
+                {
+                    "alert_id": v.get("alert_id"),
+                    "rule_title": alert.get("rule_title"),
+                    "host_id": alert.get("host_id"),
+                    "user_id": alert.get("user_id"),
+                    "level": alert.get("level"),
+                    "status": v.get("status"),
+                    "disposition": v.get("disposition"),
+                    "confidence": v.get("confidence"),
+                    "escalate": v.get("escalate"),
+                    "run_id": v.get("run_id"),
+                    "created_utc": v.get("created_utc"),
+                }
+            )
+        return sorted(out, key=lambda c: c.get("created_utc") or "", reverse=True)
+
+    def get_case(self, alert_id: str) -> dict[str, Any]:
+        case = (self.cases_dir / _safe(alert_id)).resolve()
+        if self.cases_dir.resolve() not in case.parents or not (case / "verdict.json").exists():
+            raise NotFoundError(f"Case {alert_id!r} not found")
+
+        def _read(name: str) -> Any:
+            p = case / name
+            if not p.exists():
+                return None
+            text = p.read_text(encoding="utf-8")
+            return json.loads(text) if name.endswith(".json") else text
+
+        return {
+            "alert_id": case.name,
+            "verdict": _read("verdict.json"),
+            "alert": _read("alert.json"),
+            "report_markdown": _read("report.md"),
+            "snapshot": _read("manifest.json"),
         }
 
     # ------------------------------------------------------------------ evidence
@@ -388,6 +450,11 @@ class InvestigationService:
         return _decode_payload(row)
 
     def find_record(self, event_id: str) -> dict[str, Any]:
+        if event_id.startswith(CONTEXT_PREFIX):
+            row = self.context.get(event_id) if self.context else None
+            if row is None:
+                raise NotFoundError(f"No context record {event_id!r}")
+            return {"table": row["source_table"], "record": row}
         found = SQLiteBackend(self.db_path, query_timeout_s=self.config.query_timeout_s).find_record(event_id)
         if found is None:
             raise NotFoundError(f"No event with id {event_id!r}")

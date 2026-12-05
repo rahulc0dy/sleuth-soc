@@ -1,0 +1,23 @@
+{
+  "model_name": "qwen3:8b",
+  "fallback_models": [],
+  "temperature": 0.0,
+  "max_tool_calls": 15,
+  "db_path": "data/telemetry.db",
+  "base_url": "http://ollama:11434/v1",
+  "api_key_env": "LLM_API_KEY",
+  "seed": 42,
+  "prompt_version": "v1.2.0",
+  "max_rows_per_query": 100,
+  "max_total_rows": 2000,
+  "max_tokens": 100000,
+  "max_seconds": 600.0,
+  "max_window_hours": 168,
+  "query_timeout_s": 5.0,
+  "runs_dir": "runs",
+  "cases_dir": "cases",
+  "context_dir": "data/context",
+  "prefetch_context": true,
+  "pricing": {"qwen3:8b": {"prompt": 0.0, "completion": 0.0}},
+  "app_name": "SleuthSOC"
+}

@@ -1,0 +1,15 @@
+.venv
+.git
+.pytest_cache
+.ruff_cache
+**/__pycache__
+runs
+cases
+eval/results
+web/node_modules
+web/dist
+data/raw
+data/lab
+*.db
+*.db.ingest.json
+.env

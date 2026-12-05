@@ -1,0 +1,20 @@
+# Approved exceptions. Every listed criterion must match; omitted criteria match anything.
+entries:
+  - id: AL-001
+    description: IT-Ops runs patch_check.ps1 over RDP from the jump host during the patch window.
+    user: U22
+    src_cidr: 10.0.5.10/32
+    approved_by: IT-Ops lead
+    expires: "2027-06-30"
+  - id: AL-002
+    description: Patch check script on admin workstations.
+    process_name: powershell.exe
+    command_line_contains: patch_check.ps1
+    host: W05
+    approved_by: IT-Ops lead
+    expires: "2027-06-30"
+  - id: AL-003
+    description: Old vendor support access (expired).
+    src_cidr: 203.0.113.0/24
+    approved_by: CISO
+    expires: "2025-01-31"

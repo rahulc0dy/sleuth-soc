@@ -1,0 +1,42 @@
+name: Real-model evaluation (manual)
+
+# Runs the dev evaluation on the bundled synthetic toy set with the pinned model.
+# It shows regressions in how the real model drives the pipeline; the toy set is
+# synthetic, so the numbers are never results. Needs the LLM_API_KEY secret.
+# Never point this at real or sensitive logs: free hosted models may keep prompts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: Trials per alert
+        default: "1"
+      variants:
+        description: Comma-separated variants
+        default: full,no_context
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --all-extras --dev
+      - name: Check the key is configured
+        run: test -n "$LLM_API_KEY" || (echo "Add the LLM_API_KEY repository secret." && exit 1)
+      - name: Build the toy dataset
+        run: uv run python -c "from sleuthsoc.eval.toy import build_toy_dataset; build_toy_dataset('/tmp/toy')"
+      - name: Evaluate
+        run: >
+          uv run sleuthsoc-eval run --dataset /tmp/toy --split dev --allow-dirty
+          --variants "${{ inputs.variants }}" --trials "${{ inputs.trials }}" --out /tmp/eval-real
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-real-model
+          path: /tmp/eval-real

@@ -5,12 +5,16 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
 from sleuthsoc.llm.models import ToolSpec
+
+if TYPE_CHECKING:
+    from sleuthsoc.context.tools import ContextToolbox
 from sleuthsoc.tools.audit import AuditEntry, AuditLogger
+from sleuthsoc.tools.redact import redact_row
 from sleuthsoc.tools.schemas import (
     FindRelatedEntitiesArgs,
     GetEventsInWindowArgs,
@@ -51,9 +55,10 @@ class RegisteredTool:
 class ToolRegistry:
     """Central gatekeeper: validates, clamps, executes, and logs all tool calls."""
 
-    def __init__(self, audit_logger: AuditLogger | None = None) -> None:
+    def __init__(self, audit_logger: AuditLogger | None = None, *, redact_secrets: bool = True) -> None:
         self._tools: dict[str, RegisteredTool] = {}
         self.audit_logger = audit_logger or AuditLogger()
+        self.redact_secrets = redact_secrets
 
     def register(self, tool: RegisteredTool) -> None:
         """Register a tool under its unique name."""
@@ -140,6 +145,8 @@ class ToolRegistry:
             )
 
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if self.redact_secrets:
+            rows = [redact_row(r) for r in rows]
         returned_ids = [
             str(r.get("source_record_id") or r.get("event_id") or "")
             for r in rows
@@ -173,8 +180,9 @@ def build_default_registry(
     *,
     audit_logger: AuditLogger | None = None,
     include_extended: bool = True,
+    context: ContextToolbox | None = None,
 ) -> ToolRegistry:
-    """Build the standard read-only telemetry ToolRegistry."""
+    """Build the standard read-only telemetry ToolRegistry, plus context tools when given."""
     registry = ToolRegistry(audit_logger=audit_logger)
 
     core_tools = [
@@ -251,4 +259,23 @@ def build_default_registry(
     if include_extended:
         for tool in extended_tools:
             registry.register(tool)
+    if context is not None:
+        register_context_tools(registry, context)
     return registry
+
+
+def register_context_tools(registry: ToolRegistry, context: ContextToolbox) -> None:
+    """Add the read-only enrichment tools (assets, identities, allowlist, runbooks, cases, intel)."""
+    from sleuthsoc.context.tools import CONTEXT_TOOL_SPECS
+
+    for name, description, args_model, method, cost in CONTEXT_TOOL_SPECS:
+        registry.register(
+            RegisteredTool(
+                name=name,
+                description=description,
+                args_model=args_model,
+                handler=getattr(context, method),
+                cost=cost,
+                scope="context",
+            )
+        )

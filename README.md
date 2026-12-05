@@ -3,9 +3,12 @@
 [![CI](https://github.com/rahulc0dy/sleuth-soc/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulc0dy/sleuth-soc/actions/workflows/ci.yml)
 
 **An evidence-grounded investigation agent for security alerts.** SleuthSOC
-takes an alert, investigates it with read-only queries over security
-telemetry, keeps competing explanations open, and writes a report in which
-every factual sentence cites a log record that code has checked.
+takes an alert, from a file or a Wazuh or Elastic SIEM, and investigates it
+with read-only queries over security telemetry and your organisation's
+context. It keeps competing explanations open and returns a verdict (true
+positive, benign, false positive or undetermined, and whether to escalate)
+with a report in which every factual sentence cites a log record that code
+has checked.
 
 It is built to save analysts time, not to replace them. The agent recommends
 a verdict, or says "escalate" or "insufficient evidence". A human makes the
@@ -24,8 +27,19 @@ Be clear about what exists and what has been measured:
 | Loaders for real Windows telemetry (Sysmon, Security, OTRF, Splunk exports, XML) | Working; tested on small fixtures, not yet on full public datasets |
 | Sigma-based alert generation | Working on a supported subset of Sigma |
 | Lab dataset tooling (emulation run log, labelling, datasheet) | Python side tested; PowerShell lab scripts not yet run in a live lab |
-| JSON API for a web UI | Working; tested. The React frontend is not built yet |
+| Organisation context (assets, identities, allowlists, runbooks, past cases, threat intel) | Working; tested on synthetic context |
+| Alert triage: verdict schema, code-side checks, fail-closed handling, case export (file, webhook, TheHive) | Working; tested with a scripted fake model |
+| SIEM connection (Wazuh default, Elastic profile), per-case snapshots, poller | Working against a seeded OpenSearch demo; **not yet run against a real Wazuh deployment** |
+| Alert-level evaluation, ablations, frozen test protocol, prompt-injection tests | Working; exercised only on the synthetic toy set with a fake model |
+| Shadow-mode agreement and analyst-study tooling | Working; tested. **No study has been run** |
+| Web UI, MCP server | Working; web UI checked by hand against the API, MCP server tested |
+| Docker image and Compose demo | Written; **the image has not been built yet**. CI builds it and smoke-tests the API on the first push |
 | **Results on real data** | **None yet.** The bundled scenarios are hand-written and synthetic |
+
+Phases D-G of the roadmap (context and triage, evaluation v2, validation
+tooling, shipping) are implemented. What remains is mostly human work:
+running the lab, freezing the system and running the test split once, and
+shadow mode or an analyst study.
 
 The bundled scenarios in `data/curated/` are small, hand-written incidents
 for regression tests. They are labelled `synthetic` in `data/splits.json` and
@@ -37,18 +51,19 @@ the attack lab described below. See the roadmap at the end.
 ## How it works
 
 ```
- raw logs ─► loaders ─► canonical tables ─► Sigma rules ─► alerts
- (Sysmon, Security,     (auth, process,                      │
-  OTRF, Splunk, XML)     network, DNS)                       ▼
-                              ▲                  ┌── investigation agent ──┐
-                              │ read-only tools  │ hypotheses + evidence   │
-                              └──────────────────┤ ledger + entity graph   │
-                                                 │ resolution check        │
+ raw logs ─► loaders ─► canonical tables ─► Sigma rules ─► alerts ◄── Wazuh / Elastic alerts
+ (Sysmon, Security,     (auth, process,                      │        (poller; events fetched
+  OTRF, Splunk, XML,     network, DNS)                       │         into a per-case snapshot)
+  Wazuh archives)             ▲                              ▼
+                              │ read-only tools  ┌── investigation agent ──┐ ◄── context prefetch
+                              └──────────────────┤ hypotheses + evidence   │     (assets, identities,
+   organisation context ─────────────────────────┤ ledger + entity graph   │      allowlists, runbooks,
+   (as of the alert time)     context tools      │ resolution check        │      past cases, intel)
                                                  └───────────┬─────────────┘
                                                              ▼
-                                         claim verifier ─► report (Markdown + JSON)
-                                                             │
-                                           CLI  ◄────────────┴────────► JSON API ─► web UI (planned)
+                                claim verifier ─► verdict checks ─► verdict + report
+                                                                         │
+                         cases/ · webhook · TheHive  ◄───────────────────┼──► CLI · JSON API · web UI · MCP
 ```
 
 1. **Ingest.** Loaders normalise Windows Sysmon (events 1, 3, 22) and
@@ -67,6 +82,27 @@ the attack lab described below. See the roadmap at the end.
 5. **Verify and report.** Each claim is checked against the cited rows
    (existence, time order, entities, field values, contradictions).
    Unsupported claims are demoted to hypotheses.
+6. **Verdict.** The model proposes a disposition and confidence. Code
+   checks them: a true positive with no verified malicious claim becomes
+   `undetermined` and escalates; high confidence needs a resolved
+   investigation; a hypothesis supported only by context (an allowlist entry,
+   a past case) must be confirmed by telemetry before it counts as resolved.
+   Every override is listed in the verdict's `checks`.
+
+### Organisation context
+
+Most alerts are decided by context, not by the logs alone: is this host a
+jump box, is this user in IT, is this activity allowlisted, how was the same
+rule closed last time? `data/context/` holds that context as plain files
+(`assets.csv`, `identities.csv`, `allowlist.yaml`, `runbooks/`,
+`cases.jsonl`, `threat_intel.csv`). Before the agent's first step, code looks
+up the alert's rule, host, user and source IP and puts the results in the
+prompt. Each context record has an ID (`ctx:asset:W05`) that can be cited
+like a log record, and points back to its file and line.
+
+Context is filtered **as of the alert time**. Past cases closed later, and
+indicators first seen later, are hidden. Otherwise an evaluation would leak
+the answer.
 
 ### Stop reasons
 
@@ -111,9 +147,27 @@ uv run sleuthsoc --ingest-jsonl path/to/export.jsonl \
 ```
 
 Each run writes `runs/<run_id>/` with `meta.json`, one `step_NNN.json`
-checkpoint per step, `final_state.json`, `report.md`, `report.json`,
-`audit.jsonl` (every tool call) and `llm_calls.jsonl` (model, tokens and
-latency per call, including which fallback model answered).
+checkpoint per step, `final_state.json`, `verdict.json`, `report.md`,
+`report.json`, `audit.jsonl` (every tool call, hash-chained) and
+`llm_calls.jsonl` (model, tokens and latency per call, including which
+fallback model answered).
+
+Triage a batch of alerts, writing one case per alert to `cases/<alert_id>/`:
+
+```bash
+uv run sleuthsoc-triage --alerts data/alerts.jsonl --since 2026-11-01T00:00:00Z --limit 3
+uv run sleuthsoc-triage --siem --since 2027-01-10T00:00:00Z --limit 3     # from the configured SIEM
+uv run sleuthsoc-poll --siem --interval 60                                # keep polling
+```
+
+Or run everything in Docker with a local model and a demo SIEM:
+
+```bash
+make demo        # then open http://127.0.0.1:8000
+```
+
+See [`docs/deploy.md`](docs/deploy.md) for Docker, the demo and the MCP
+server, and [`docs/siem.md`](docs/siem.md) for connecting Wazuh or Elastic.
 
 ---
 
@@ -140,6 +194,10 @@ latency per call, including which fallback model answered).
   to the local model.
 - The client sends `seed` and `temperature=0`. Free hosted models do not
   guarantee determinism, so repeat runs and report the spread.
+- `pricing` in the config (USD per million prompt and completion tokens)
+  turns token counts into a cost per alert. Models without a price are
+  reported as cost unknown, not as free. `max_cost_usd` stops an
+  investigation once its spend reaches the cap.
 
 ---
 
@@ -215,17 +273,21 @@ These are marked as such and must not be mixed with emulation-log labels.
 
 ---
 
-## API and web UI
+## API, web UI and MCP
 
 ```bash
-make api        # JSON API on http://127.0.0.1:8000
+make web        # build the React UI with Bun (web/dist)
+make api        # API and UI on http://127.0.0.1:8000
+make mcp        # the read-only tools as an MCP server (stdio)
 ```
 
-The API starts investigations in the background, streams progress as
-server-sent events, lists past runs, and returns the raw row behind any
-citation. Set `SLEUTHSOC_API_TOKEN` to require a bearer token. The full
-contract is in [`docs/api.md`](docs/api.md). The React/Vite frontend is
-planned; see [`web/README.md`](web/README.md).
+The web UI shows the case queue, the alert list with an **Investigate**
+button, a live view of a running investigation (tool calls, hypotheses,
+resolution check), and past runs. Every cited record ID opens the raw row
+behind it. The API starts investigations in the background, streams
+progress, and verifies a run's audit chain. Set `SLEUTHSOC_API_TOKEN` to
+require a bearer token. See [`docs/api.md`](docs/api.md),
+[`web/README.md`](web/README.md) and [`docs/deploy.md`](docs/deploy.md).
 
 ---
 
@@ -234,28 +296,53 @@ planned; see [`web/README.md`](web/README.md).
 - **Read-only by construction.** SQLite is opened with `mode=ro`. Tools take
   validated, allow-listed arguments and build parameterised queries. There is
   no free-form SQL, shell or network tool. New backends implement the same
-  narrow `QueryBackend` interface (`src/sleuthsoc/tools/backend.py`).
+  narrow `QueryBackend` interface (`src/sleuthsoc/tools/backend.py`). The SIEM
+  client can only send `_search` requests.
 - **Log text is data, not instructions.** Attacker-controlled strings are
   wrapped as untrusted data. The policy prompt tells the model never to follow
   them. The fault injectors include prompt-injection cases.
 - **Budgets.** Every agent shares the same caps on tool calls, rows, tokens and
   wall time.
 - **Audit.** Every tool call is logged with its arguments and the record IDs it
-  returned.
-- **No response actions.** The agent never isolates hosts or disables
-  accounts. Recommendations in the report are advisory.
+  returned. The log is hash-chained, and its head is stored in the verdict,
+  so edits to the log can be detected.
+- **Secret redaction.** Passwords, tokens, keys and similar values in
+  returned rows (command lines included) are masked before the model sees
+  them. Identifiers such as hosts, users and IPs are kept.
+- **Fail closed.** If an investigation errors or times out, the alert is
+  still written as a case with status `not_investigated` and `escalate: true`.
+  It is never silently dropped or closed.
+- **Cost cap.** `max_cost_usd` per investigation and `--max-per-poll` per
+  poll bound model spend during an alert storm.
+- **No response actions (autonomy level L1).** The agent never isolates
+  hosts or disables accounts. It investigates and recommends; a person
+  decides and acts.
 
 ---
 
 ## Evaluation
 
-`src/sleuthsoc/eval/` has metrics (malicious-event precision and recall,
-attack-chain edge F1, claim provenance, unsupported-claim rate, ATT&CK
-precision), a benchmark runner for comparing agents under one budget, and
-fault injectors (missing data, duplicates and noise, tool failures and
-prompt injection in telemetry). Tests use a scripted `FakeLLM`.
-Those tests prove the loop, tools and state handling work. They say nothing
-about how well a real model investigates.
+`sleuthsoc-eval` scores triage **per alert**. The headline metric is the
+missed-malicious rate: malicious alerts closed as benign without escalation.
+It also reports false alarms, benign alerts resolved without escalation,
+escalation quality, scope recall, citation validity and cost per alert, with
+confidence intervals that resample whole campaigns. It runs ablations
+(`no_context`, `no_verifier`, the baseline agents, ...), measures the
+prompt-injection attack success rate, and enforces the frozen, run-once
+protocol for the test split. See [`docs/evaluation.md`](docs/evaluation.md).
+
+```bash
+make eval-smoke   # whole pipeline on the toy set with a fake model; the numbers mean nothing
+```
+
+The older scenario metrics (event precision and recall, attack-chain edge F1,
+ATT&CK precision) and fault injectors are still in `src/sleuthsoc/eval/`.
+Tests use a scripted `FakeLLM`. They prove the loop, tools and state
+handling work. They say nothing about how well a real model investigates.
+
+For validation with people, `sleuthsoc-shadow` compares SleuthSOC's
+verdicts with analysts' close reasons (shadow mode), and plans and analyses a
+small crossover study. See [`docs/analyst_study.md`](docs/analyst_study.md).
 
 ---
 
@@ -263,23 +350,30 @@ about how well a real model investigates.
 
 ```
 src/sleuthsoc/
-  agents/       evidence-grounded agent, ReAct and Plan-and-Execute baselines, event hooks
-  api/          Starlette JSON API (optional extra)
+  agents/       evidence-grounded agent, ReAct and Plan-and-Execute baselines, context prefetch
+  api/          Starlette JSON API; serves the web UI (optional extra)
   attack/       pinned MITRE ATT&CK mapping
+  cases/        case sinks: files, signed webhook, TheHive
+  context/      organisation context store and context tools
   detection/    Sigma subset evaluator and alert generation
-  eval/         metrics, benchmark runner, fault injection
-  ingest/       schema, loaders (Sysmon/Security/OTRF/Splunk/XML), OCSF export, splits
+  eval/         alert-level evaluation, ablations, frozen test, injection, scenario metrics
+  ingest/       schema, loaders (Sysmon/Security/OTRF/Splunk/XML/Wazuh), OCSF export, splits
   labeling/     emulation run log, event and alert labels, agreement, lab dataset build
-  llm/          OpenAI-compatible client with pinned model and fallbacks; FakeLLM
-  report/       Markdown and JSON reports
+  llm/          OpenAI-compatible client with pinned model and fallbacks; cost; FakeLLM
+  mcp/          MCP stdio server for the read-only tools
+  report/       Markdown and JSON reports; verdict schema and checks
+  shadow/       shadow-mode agreement and analyst-study tooling
+  siem/         read-only search client, Wazuh/Elastic profiles, snapshots, poller
   state/        investigation state, evidence ledger, entity graph, resolution check
-  tools/        read-only tools, QueryBackend (SQLite, in-memory), audit log
+  tools/        read-only tools, QueryBackend (SQLite, in-memory), audit log, redaction
   verifier/     claim verifier
   service.py    shared application layer for the CLI and API
+  triage.py     alert -> investigation -> verdict -> case pipeline
 lab/            attack lab guide, PowerShell scripts, datasheet template
 rules/sigma/    starter detection rules
-data/           curated synthetic scenarios, ground truth, splits
-docs/ web/      API contract and web UI plan
+data/           curated synthetic scenarios, ground truth, splits, synthetic context
+docs/           API, SIEM, evaluation, analyst study, deployment
+web/            React + Vite UI (Bun)
 ```
 
 ## Development
@@ -289,27 +383,37 @@ make test       # pytest, no network needed
 make lint       # ruff
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint, tests and a database rebuild on
-Python 3.10 and 3.13 for every push to `main` and every pull request.
+CI (`.github/workflows/ci.yml`) runs lint, tests, a database rebuild and the
+evaluation smoke test on Python 3.10 and 3.13, and type-checks and builds the
+web UI with Bun, for every push to `main` and every pull request. A separate,
+manually started workflow (`eval-real-model.yml`) runs the toy evaluation
+against a real model.
 
 ## Limitations
 
-- No results on real data yet. Every bundled scenario is synthetic.
+- No results on real data yet. Every bundled scenario, and the bundled
+  context, is synthetic.
 - Only Windows endpoint telemetry. No identity-provider, cloud, email or
   Linux sources yet.
 - One small Sigma subset and six starter rules.
 - Free hosted models are rate-limited and not deterministic.
 - The lab PowerShell scripts have not yet been run end to end.
+- The SIEM connection has been tested against a seeded OpenSearch node, not
+  a production Wazuh or Elastic deployment.
+- Wazuh alerts from the lab are not yet labelled automatically.
 
 ## Roadmap
 
-1. **Context and alert triage.** A SIEM alert poller (Wazuh or Elastic),
-   enrichment tools (assets, identity, allowlists, runbooks, past cases), a
-   verdict schema, and case export.
-2. **Frozen evaluation.** Alert-level metrics (missed-malicious rate,
-   disposition accuracy, escalation quality, cost per alert) on held-out lab
-   and public campaigns, run once after freezing code and prompts.
-3. **Real-world validation.** Shadow mode on a live alert stream and a small
-   analyst study.
-4. **Ship.** The React web UI, Docker Compose, an MCP server for the tools,
-   and a released lab dataset.
+The code for every planned phase exists. The rest is data and measurement:
+
+1. **Real-model check.** Three trials on the dev scenarios with the pinned
+   model, and a local model through Ollama. Read the failures.
+2. **Lab.** Stand up the Wazuh lab, run the PowerShell scripts, build the
+   first lab campaigns, and check labels with a second labeller.
+3. **Dev tuning.** Ablations on dev campaigns until the missed-malicious
+   rate stops improving. Then freeze.
+4. **Frozen test.** One run on held-out lab and public campaigns, recorded
+   in `eval/TEST_RUNS.jsonl`.
+5. **Validation with people.** Shadow mode on a live alert stream, or the
+   crossover study with 3-5 analysts.
+6. **Release.** Publish the lab dataset with its datasheet.

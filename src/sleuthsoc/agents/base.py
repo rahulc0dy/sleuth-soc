@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from sleuthsoc.agents.prompts import PROMPT_VERSION
+from sleuthsoc.llm.cost import summarize_cost
 from sleuthsoc.llm.models import LLMClient, LLMResponse, Message, ToolCall, ToolSpec
 from sleuthsoc.state.checkpoints import RunLogger, generate_run_id
 from sleuthsoc.state.models import (
@@ -21,6 +22,7 @@ from sleuthsoc.state.models import (
     ToolCallRecord,
 )
 from sleuthsoc.tools.registry import ToolRegistry
+from sleuthsoc.tools.schemas import ToolResult
 
 logger = logging.getLogger("sleuthsoc.agents")
 
@@ -42,6 +44,13 @@ class AgentEvent(BaseModel):
 EventSink = Callable[[AgentEvent], None]
 
 
+class PrefetchCall(BaseModel):
+    """A read-only lookup that code runs before the model's first turn."""
+
+    tool_name: str = Field(min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 class InvestigationRequest(BaseModel):
     """Input objective supplied to any SleuthSOC agent."""
 
@@ -49,6 +58,11 @@ class InvestigationRequest(BaseModel):
     seed_alert: str = Field(min_length=1)
     time_window: tuple[str, str] | None = None
     scenario_id: str | None = None
+    # Structured alert (rule, entities, trigger records) when the request came from a detection.
+    alert: dict[str, Any] | None = None
+    # Context lookups code runs for every agent alike before step 0. They are
+    # logged and audited, and do not count against the model's tool budget.
+    prefetch: list[PrefetchCall] = Field(default_factory=list)
 
 
 class BaseAgent(ABC):
@@ -74,6 +88,10 @@ class BaseAgent(ABC):
         self.event_sink = event_sink
         self._event_seq = 0
         self._current_run_id: str | None = None
+        self._prefetched: list[ToolResult] = []
+        self._calls_at_start = 0
+        # USD per 1M tokens per model, used to enforce budget.max_cost_usd.
+        self.pricing: dict[str, Any] = {}
 
     def _emit(self, event_type: str, **data: Any) -> None:
         """Send a progress event to the sink; a failing sink never breaks an investigation."""
@@ -140,7 +158,46 @@ class BaseAgent(ABC):
             model_name=self.llm.model_name,
             budget=self.budget.model_dump(mode="json"),
         )
+        self._calls_at_start = len(self.llm.call_logs)
+        self._prefetched = self._run_prefetch(request, state)
         return state, enforcer, run_logger
+
+    def _run_prefetch(self, request: InvestigationRequest, state: InvestigationState) -> list[ToolResult]:
+        """Run code-chosen context lookups. Failures are recorded, never fatal."""
+        results: list[ToolResult] = []
+        available = set(self.registry.tool_names())
+        for call in request.prefetch:
+            if call.tool_name not in available:
+                continue
+            result = self.registry.execute(call.tool_name, call.arguments)
+            state.tool_history.append(
+                ToolCallRecord(
+                    step=0,
+                    query_id=result.query_id,
+                    tool_name=result.tool_name,
+                    arguments={**call.arguments, "_prefetch": True},
+                    ok=result.ok,
+                    row_count=result.row_count,
+                    truncated=result.truncated,
+                    error=result.error,
+                    duration_ms=result.duration_ms,
+                )
+            )
+            self._emit(
+                "prefetch",
+                query_id=result.query_id,
+                tool_name=result.tool_name,
+                arguments=call.arguments,
+                ok=result.ok,
+                row_count=result.row_count,
+                source_record_ids=[str(r.get("source_record_id")) for r in result.rows][:50],
+            )
+            results.append(result)
+        return results
+
+    def _seed_prompt(self, request: InvestigationRequest) -> str:
+        """Seed objective plus any context gathered by code before the first turn."""
+        return format_seed_prompt(request, self._prefetched)
 
     def _call_llm_within_budget(
         self,
@@ -161,6 +218,13 @@ class BaseAgent(ABC):
         if timeout_s <= 0:
             state.stop_reason = "budget_exhausted"
             return None
+
+        if self.budget.max_cost_usd is not None:
+            spent = summarize_cost(self.llm.call_logs[self._calls_at_start:], self.pricing).cost_usd
+            if spent is not None and spent >= self.budget.max_cost_usd:
+                state.stop_reason = "budget_exhausted"
+                state.stop_detail = f"Cost cap reached (${spent:.4f} of ${self.budget.max_cost_usd:.4f})."
+                return None
 
         try:
             resp = self.llm.complete(
@@ -295,11 +359,25 @@ class BaseAgent(ABC):
         return state
 
 
-def format_seed_prompt(request: InvestigationRequest) -> str:
-    """Format the initial investigation alert and optional time window cleanly."""
+def format_seed_prompt(
+    request: InvestigationRequest, prefetched: Sequence[ToolResult] = ()
+) -> str:
+    """Format the initial investigation alert, time window and pre-gathered context."""
     parts = [f"Investigation Objective:\n{request.seed_alert}"]
     if request.time_window is not None:
         parts.append(
             f"Suggested initial UTC time window: {request.time_window[0]} to {request.time_window[1]}"
         )
+    useful = [r for r in prefetched if r.ok and r.rows]
+    empty = [r.tool_name for r in prefetched if r.ok and not r.rows]
+    if useful or empty:
+        lines = [
+            "Context gathered automatically before step 0 (organisation context, not telemetry). "
+            "Cite these rows by source_record_id like any other evidence. Context says what is "
+            "expected; telemetry shows what happened."
+        ]
+        lines.extend(r.to_llm_text() for r in useful)
+        if empty:
+            lines.append(f"Lookups with no match: {', '.join(sorted(set(empty)))}.")
+        parts.append("\n".join(lines))
     return "\n\n".join(parts)

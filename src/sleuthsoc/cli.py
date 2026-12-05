@@ -6,8 +6,8 @@ import logging
 from pathlib import Path
 
 from sleuthsoc.agents.base import InvestigationRequest
-from sleuthsoc.agents.evidence_agent import EvidenceGroundedAgent
 from sleuthsoc.config import load_config, validate_live_config
+from sleuthsoc.context.store import ContextStore
 from sleuthsoc.detection.alerts import read_alerts_jsonl
 from sleuthsoc.eval.metrics import evaluate_investigation
 from sleuthsoc.ingest.pipeline import (
@@ -16,8 +16,8 @@ from sleuthsoc.ingest.pipeline import (
     load_ground_truth,
 )
 from sleuthsoc.llm.client import create_llm_client
-from sleuthsoc.service import build_agent, write_audit_log
-from sleuthsoc.tools.audit import AuditLogger
+from sleuthsoc.report.verdict import render_verdict_markdown
+from sleuthsoc.triage import request_for_alert, run_investigation
 
 
 def configure_logging(verbose: bool = False) -> None:
@@ -60,6 +60,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--alerts-file", default="data/alerts.jsonl", help="Alerts JSONL file.")
     parser.add_argument("--start-utc", default=None, help="Optional initial window start (ISO UTC).")
     parser.add_argument("--end-utc", default=None, help="Optional initial window end (ISO UTC).")
+    parser.add_argument("--context-dir", default=None, help="Organisation context directory (default: config).")
+    parser.add_argument("--no-context", action="store_true", help="Disable context tools and prefetch.")
     parser.add_argument("--verbose", action="store_true", help="Enable structured debug logging.")
     args = parser.parse_args(argv)
 
@@ -113,27 +115,36 @@ def main(argv: list[str] | None = None) -> None:
         or args.alert_id
         or (Path(args.ingest_jsonl).stem if args.ingest_jsonl else "adhoc")
     )
-    audit_logger = AuditLogger()
-    agent = build_agent(
-        cfg,
-        args.agent,
-        db_path=db_path,
-        llm=create_llm_client(cfg),
-        audit_logger=audit_logger,
-    )
+    context = None
+    context_dir = args.context_dir or cfg.context_dir
+    if not args.no_context and context_dir and Path(context_dir).is_dir():
+        context = ContextStore.from_dir(context_dir)
 
-    state = agent.run(
-        InvestigationRequest(
+    if alert is not None and not args.alert:
+        request = request_for_alert(alert, use_context=context is not None and cfg.prefetch_context)
+        if args.start_utc and args.end_utc:
+            request.time_window = time_window
+        context = context.view(alert.timestamp_utc) if context is not None else None
+    else:
+        request = InvestigationRequest(
             investigation_id=inv_id,
             seed_alert=seed_alert,
             time_window=time_window,
             scenario_id=args.scenario or inv_id,
         )
+    outcome = run_investigation(
+        cfg,
+        request,
+        db_path=db_path,
+        llm=create_llm_client(cfg),
+        agent=args.agent,
+        context=context,
+        alert_entities=alert.entity_keys() if alert is not None else (),
     )
+    state = outcome.state
 
-    # Flush audit log inside the generated run folder.
-    write_audit_log(cfg.runs_dir, state, audit_logger)
-
+    print(render_verdict_markdown(outcome.verdict))
+    print("---\n")
     print(state.final_report)
     if state.stop_detail:
         print(f"\nStop detail: {state.stop_detail}")
@@ -141,9 +152,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"\nArtifacts saved under: {Path(cfg.runs_dir) / state.run_id}")
 
     if gt is not None:
-        report = agent.last_report if isinstance(agent, EvidenceGroundedAgent) else None
-        graph = agent.last_graph if isinstance(agent, EvidenceGroundedAgent) else None
-        metrics = evaluate_investigation(state, gt, report=report, graph=graph)
+        metrics = evaluate_investigation(state, gt, report=outcome.report, graph=outcome.graph)
         print("\n--- Evaluation Metrics ---")
         print(metrics.model_dump_json(indent=2))
 

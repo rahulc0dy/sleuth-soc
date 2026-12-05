@@ -74,6 +74,35 @@ def summarize_telemetry_row(table: str, row: dict[str, Any]) -> str:
             f"{row.get('resolved_ip')} on host={row.get('host_id')} "
             f"(process={row.get('process_guid')})"
         )
+    if table == "context_assets":
+        return (
+            f"Asset inventory: host={row.get('host_id')} role={row.get('role')} owner={row.get('owner')} "
+            f"criticality={row.get('criticality')} tags={row.get('tags')}"
+        )
+    if table == "context_identities":
+        return (
+            f"Directory: user={row.get('user_id')} department={row.get('department')} title={row.get('title')} "
+            f"groups={row.get('groups')} privileged={row.get('privileged')} "
+            f"service_account={row.get('service_account')} enabled={row.get('enabled')}"
+        )
+    if table == "context_allowlist":
+        return (
+            f"Allowlist entry {row.get('id')}{' (EXPIRED)' if row.get('expired') else ''}: "
+            f"{row.get('description')} [matched on {row.get('matched_criteria')}]"
+        )
+    if table == "context_runbooks":
+        return f"Runbook for rule {row.get('rule_id')}: {row.get('title')}"
+    if table == "context_cases":
+        return (
+            f"Past case {row.get('case_id')} (rule={row.get('rule_id')}, host={row.get('host_id')}, "
+            f"user={row.get('user_id')}) closed {row.get('closed_utc')} as {row.get('disposition')}: "
+            f"{str(row.get('notes') or '')[:160]}"
+        )
+    if table == "context_threat_intel":
+        return (
+            f"Threat intel: {row.get('type')} {row.get('indicator')} rated {row.get('verdict')} by "
+            f"{row.get('source')} (first seen {row.get('first_seen')})"
+        )
     return f"Row {row.get('source_record_id')} from {table}"
 
 
@@ -95,6 +124,11 @@ def _estimate_row_reliability(table: str, row: dict[str, Any]) -> float:
         return 0.75
     if table in ("network_events", "dns_events") and not row.get("process_guid"):
         return 0.8
+    if table == "context_allowlist" and row.get("expired"):
+        return 0.2
+    if table in ("context_cases", "context_allowlist", "context_threat_intel"):
+        # Human judgements and third-party ratings, not observations of this event.
+        return 0.7
     return 1.0
 
 
