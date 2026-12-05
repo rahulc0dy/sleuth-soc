@@ -1,0 +1,24 @@
+title: Network share discovery with net.exe
+id: sleuthsoc-proc-0003
+status: experimental
+description: net view / net use against another host, often a precursor to lateral movement.
+author: SleuthSOC
+tags:
+  - attack.discovery
+  - attack.t1135
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith:
+      - '\net.exe'
+      - '\net1.exe'
+  selection_args:
+    CommandLine|contains:
+      - ' view \\'
+      - ' use \\'
+  condition: selection_image and selection_args
+falsepositives:
+  - Login scripts that map drives
+level: medium

@@ -1,0 +1,28 @@
+title: PowerShell outbound connection to a public address
+id: sleuthsoc-net-0001
+status: experimental
+description: powershell.exe initiating a connection to a non-private IP, typical of download cradles and C2.
+author: SleuthSOC
+tags:
+  - attack.command-and-control
+  - attack.t1071.001
+  - attack.t1105
+logsource:
+  product: windows
+  category: network_connection
+detection:
+  selection:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+    Initiated: 'true'
+  filter_private:
+    DestinationIp|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+      - '127.0.0.0/8'
+  condition: selection and not filter_private
+falsepositives:
+  - Update checks by legitimate PowerShell modules
+level: medium

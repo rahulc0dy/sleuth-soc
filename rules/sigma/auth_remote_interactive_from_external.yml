@@ -1,0 +1,27 @@
+title: Remote interactive logon from a non-private address
+id: sleuthsoc-auth-0001
+status: experimental
+description: Successful RDP (logon type 10) whose source IP is outside private address space.
+author: SleuthSOC
+tags:
+  - attack.lateral-movement
+  - attack.t1021.001
+  - attack.initial-access
+  - attack.t1133
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4624
+    LogonType: 10
+  filter_private:
+    IpAddress|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+      - '127.0.0.0/8'
+  condition: selection and not filter_private
+falsepositives:
+  - Vendors with approved external RDP access
+level: high
