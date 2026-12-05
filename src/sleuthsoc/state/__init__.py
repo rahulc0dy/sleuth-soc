@@ -23,8 +23,11 @@ from sleuthsoc.state.models import (
     StopReason,
     ToolCallRecord,
 )
+from sleuthsoc.state.resolution import ResolutionAssessment, assess_resolution
 
 __all__ = [
+    "ResolutionAssessment",
+    "assess_resolution",
     "Budget",
     "BudgetEnforcer",
     "BudgetUsage",

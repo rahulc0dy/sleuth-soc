@@ -5,7 +5,12 @@ import json
 import re
 from typing import Any
 
-from sleuthsoc.agents.base import BaseAgent, InvestigationRequest, format_seed_prompt
+from sleuthsoc.agents.base import (
+    BaseAgent,
+    EventSink,
+    InvestigationRequest,
+    format_seed_prompt,
+)
 from sleuthsoc.agents.prompts import PROMPT_VERSION, SECURITY_POLICY_PROMPT
 from sleuthsoc.agents.utility import (
     CandidateAction,
@@ -28,6 +33,7 @@ from sleuthsoc.state.models import (
     InvestigationState,
     ToolCallRecord,
 )
+from sleuthsoc.state.resolution import assess_resolution
 from sleuthsoc.tools.registry import ToolRegistry
 from sleuthsoc.verifier.checker import ClaimVerifier
 from sleuthsoc.verifier.models import AtomicClaim, VerificationReport
@@ -69,10 +75,10 @@ Two valid JSON actions:
   ]
 }
 
-2) Conclude investigation once evidence is sufficient or cannot resolve the alert:
+2) Conclude investigation once evidence is sufficient, cannot resolve the alert, or needs a human:
 {
   "action": "conclude",
-  "stop_reason": "resolved" | "insufficient_evidence",
+  "stop_reason": "resolved" | "insufficient_evidence" | "escalate",
   "reasoning": "final summary",
   "hypotheses": [{"hypothesis_id": "H1", "statement": "..."}],
   "hypothesis_updates": [...],
@@ -103,6 +109,10 @@ Two valid JSON actions:
 }
 
 IMPORTANT:
+- Use "escalate" when evidence supports competing explanations (e.g. both benign and malicious) or
+  when the potential impact requires a human decision. Escalating is a correct outcome, not a failure.
+- When a "Resolution check" notice says the ledger already supports one hypothesis, conclude unless a
+  specific unanswered question could still change the verdict.
 - Only classify claims as "malicious" when telemetry genuinely indicates malicious activity.
 - If the incident is benign maintenance/expected behaviour, classify claims as "benign_context" and leave `attack_mappings` empty or mark them "benign_context".
 - Every claim MUST be atomic and every attribute in `attributes` must match the cited telemetry fields."""
@@ -140,6 +150,7 @@ class EvidenceGroundedAgent(BaseAgent):
         use_competing_hypotheses: bool = True,
         use_verifier: bool = True,
         use_llm_judge_in_verifier: bool = False,
+        event_sink: EventSink | None = None,
     ) -> None:
         super().__init__(
             llm=llm,
@@ -147,6 +158,7 @@ class EvidenceGroundedAgent(BaseAgent):
             budget=budget,
             prompt_version=prompt_version,
             runs_dir=runs_dir,
+            event_sink=event_sink,
         )
         self.weights = weights or UtilityWeights()
         self.taxonomy = taxonomy or AttackTaxonomy()
@@ -186,10 +198,30 @@ class EvidenceGroundedAgent(BaseAgent):
         format_repairs_used = 0
 
         step = 0
+        final_turn = False
+        last_nudged_status: str | None = None
         while True:
             if enforcer.exhaustion_reason() is not None:
-                state.stop_reason = "budget_exhausted"
-                break
+                # Tool/row budget is spent. If tokens and time remain, give the model one
+                # last turn to conclude from what it already has instead of dropping its work.
+                if not final_turn and enforcer.can_run_llm_call()[0]:
+                    final_turn = True
+                    messages.append(
+                        Message(
+                            role="user",
+                            content=(
+                                "Tool budget exhausted: no more queries can run. Respond now with "
+                                '`"action": "conclude"` using only evidence already retrieved. '
+                                'Choose "insufficient_evidence" or "escalate" if it cannot decide.'
+                            ),
+                        )
+                    )
+                    self._emit("final_turn", reason=enforcer.exhaustion_reason())
+                elif final_turn and format_repairs_used > 0 and enforcer.can_run_llm_call()[0]:
+                    pass  # allow the single format-repair retry of the final conclude turn
+                else:
+                    state.stop_reason = "budget_exhausted"
+                    break
 
             turn_context = self._build_state_context(state, graph, enforcer)
             turn_messages = messages + [Message(role="user", content=turn_context)]
@@ -223,13 +255,15 @@ class EvidenceGroundedAgent(BaseAgent):
                         )
                     )
                     continue
-                state.stop_reason = "insufficient_evidence"
+                state.stop_reason = "budget_exhausted" if final_turn else "insufficient_evidence"
+                state.stop_detail = "Model did not return valid protocol JSON."
                 self._save_step(run_logger, step, state)
                 break
 
             format_repairs_used = 0
             if decision.get("reasoning"):
                 state.reasoning_summaries.append(str(decision["reasoning"]))
+                self._emit("reasoning", step=step, text=str(decision["reasoning"]))
 
             # Stage 1: Apply hypothesis definitions/questions and defer unretrieved evidence updates.
             pending_updates = self._apply_pre_execution_updates(state, ledger, decision)
@@ -237,9 +271,8 @@ class EvidenceGroundedAgent(BaseAgent):
             if decision.get("action") == "conclude":
                 # Flush any deferred updates referencing already-known records as rejected if invalid.
                 self._resolve_post_execution_updates(state, ledger, pending_updates)
-                stop = str(decision.get("stop_reason") or "resolved")
-                state.stop_reason = (
-                    "insufficient_evidence" if stop == "insufficient_evidence" else "resolved"
+                self._apply_conclusion_stop_reason(
+                    state, str(decision.get("stop_reason") or "resolved"), final_turn=final_turn
                 )
                 proposed_claims = _parse_claims(decision.get("confirmed_claims"))
                 proposed_attack = decision.get("attack_mappings")
@@ -247,6 +280,14 @@ class EvidenceGroundedAgent(BaseAgent):
                 recommended_followup = [
                     str(x) for x in (decision.get("recommended_followup") or [])
                 ]
+                self._emit_hypotheses(state)
+                self._save_step(run_logger, step, state)
+                break
+
+            if final_turn:
+                state.stop_reason = "budget_exhausted"
+                state.stop_detail = "Model proposed more queries after the tool budget was spent."
+                self._resolve_post_execution_updates(state, ledger, pending_updates)
                 self._save_step(run_logger, step, state)
                 break
 
@@ -254,6 +295,7 @@ class EvidenceGroundedAgent(BaseAgent):
             if not candidates:
                 self._resolve_post_execution_updates(state, ledger, pending_updates)
                 state.stop_reason = "insufficient_evidence"
+                state.stop_detail = "Model proposed no candidate queries and did not conclude."
                 self._save_step(run_logger, step, state)
                 break
 
@@ -271,6 +313,7 @@ class EvidenceGroundedAgent(BaseAgent):
 
             # Stage 3: Re-apply deferred updates against newly ingested evidence.
             self._resolve_post_execution_updates(state, ledger, pending_updates)
+            self._emit_hypotheses(state)
 
             # Prompt replanning guidance if query failed or returned zero rows.
             if records and (not records[0].ok or records[0].row_count == 0):
@@ -285,12 +328,27 @@ class EvidenceGroundedAgent(BaseAgent):
                     )
                 )
 
+            # Deterministic resolution check: nudge the model once per status change.
+            assessment = assess_resolution(state)
+            state.resolution_status = assessment.status
+            self._emit("resolution_check", step=step, **assessment.model_dump(mode="json"))
+            if assessment.status != "open" and assessment.status != last_nudged_status:
+                last_nudged_status = assessment.status
+                if assessment.resolved:
+                    notice = (
+                        f"Resolution check: {assessment.reason} Conclude now with "
+                        '`"stop_reason": "resolved"` unless a specific unanswered question '
+                        "could still change the verdict."
+                    )
+                else:
+                    notice = (
+                        f"Resolution check: {assessment.reason} Either run one query that can "
+                        'separate them or conclude with `"stop_reason": "escalate"`.'
+                    )
+                messages.append(Message(role="user", content=notice))
+
             self._save_step(run_logger, step, state)
             step += 1
-
-            if enforcer.exhaustion_reason() is not None:
-                state.stop_reason = "budget_exhausted"
-                break
 
         report = self._finalize_report(
             state=state,
@@ -307,6 +365,45 @@ class EvidenceGroundedAgent(BaseAgent):
             state,
             enforcer,
             report_json_text=export_report_json(report),
+        )
+
+    def _apply_conclusion_stop_reason(
+        self, state: InvestigationState, requested: str, *, final_turn: bool
+    ) -> None:
+        """Map the model's requested stop reason, letting code overrule unjustified claims."""
+        assessment = assess_resolution(state)
+        state.resolution_status = assessment.status
+        details: list[str] = []
+        if requested == "escalate":
+            state.stop_reason = "escalate"
+        elif requested == "insufficient_evidence":
+            state.stop_reason = "insufficient_evidence"
+        elif assessment.conflict:
+            state.stop_reason = "escalate"
+            details.append(f"Model said resolved, but code found a conflict: {assessment.reason}")
+        else:
+            state.stop_reason = "resolved"
+            if not assessment.resolved:
+                details.append(f"Model concluded before the resolution check passed: {assessment.reason}")
+        if final_turn:
+            details.append("Concluded on the final turn after the tool budget was spent.")
+        state.stop_detail = " ".join(details) or None
+
+    def _emit_hypotheses(self, state: InvestigationState) -> None:
+        self._emit(
+            "hypotheses",
+            hypotheses=[
+                {
+                    "hypothesis_id": h.hypothesis_id,
+                    "statement": h.statement,
+                    "status": h.status,
+                    "support_score": h.support_score,
+                    "contradict_score": h.contradict_score,
+                    "evidence_for": list(h.evidence_for),
+                    "evidence_against": list(h.evidence_against),
+                }
+                for h in state.hypotheses
+            ],
         )
 
     def _build_state_context(
@@ -494,6 +591,7 @@ class EvidenceGroundedAgent(BaseAgent):
             duration_ms=result.duration_ms,
         )
         state.tool_history.append(rec)
+        self._emit_tool_call(rec, result.rows)
 
         if result.ok and self.use_ledger:
             ledger.ingest_tool_result(result)

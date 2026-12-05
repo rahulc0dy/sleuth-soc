@@ -4,8 +4,10 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +23,23 @@ from sleuthsoc.state.models import (
 from sleuthsoc.tools.registry import ToolRegistry
 
 logger = logging.getLogger("sleuthsoc.agents")
+
+
+class AgentEvent(BaseModel):
+    """One progress event emitted while an investigation runs.
+
+    Events let a UI or API stream progress live. They are informational only:
+    the checkpoint files under ``runs/`` stay the source of truth.
+    """
+
+    seq: int = Field(ge=0)
+    run_id: str | None = None
+    type: str
+    timestamp_utc: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+EventSink = Callable[[AgentEvent], None]
 
 
 class InvestigationRequest(BaseModel):
@@ -45,12 +64,29 @@ class BaseAgent(ABC):
         budget: Budget | None = None,
         prompt_version: str = PROMPT_VERSION,
         runs_dir: str | Path | None = None,
+        event_sink: EventSink | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.budget = budget or Budget()
         self.prompt_version = prompt_version
         self.runs_dir = Path(runs_dir) if runs_dir is not None else None
+        self.event_sink = event_sink
+        self._event_seq = 0
+        self._current_run_id: str | None = None
+
+    def _emit(self, event_type: str, **data: Any) -> None:
+        """Send a progress event to the sink; a failing sink never breaks an investigation."""
+        if self.event_sink is None:
+            return
+        event = AgentEvent(
+            seq=self._event_seq, run_id=self._current_run_id, type=event_type, data=data
+        )
+        self._event_seq += 1
+        try:
+            self.event_sink(event)
+        except Exception:  # observers must never affect the investigation
+            logger.exception("Event sink raised while handling %s", event_type)
 
     @abstractmethod
     def run(self, request: InvestigationRequest) -> InvestigationState:
@@ -72,6 +108,8 @@ class BaseAgent(ABC):
             budget=self.budget,
         )
         enforcer = BudgetEnforcer(self.budget, state.usage, t_start=t_start)
+        self._current_run_id = run_id
+        self._event_seq = 0
 
         # Stamp audit logger with run attribution metadata.
         self.registry.audit_logger.investigation_id = request.investigation_id
@@ -86,11 +124,22 @@ class BaseAgent(ABC):
                     "agent_name": self.agent_name,
                     "scenario_id": request.scenario_id,
                     "model_name": self.llm.model_name,
+                    "fallback_models": list(getattr(self.llm, "fallback_models", []) or []),
                     "temperature": self.llm.temperature,
                     "prompt_version": self.prompt_version,
                     "budget": self.budget.model_dump(mode="json"),
                 }
             )
+        self._emit(
+            "run_started",
+            investigation_id=request.investigation_id,
+            agent_name=self.agent_name,
+            scenario_id=request.scenario_id,
+            seed_alert=request.seed_alert,
+            time_window=list(request.time_window) if request.time_window else None,
+            model_name=self.llm.model_name,
+            budget=self.budget.model_dump(mode="json"),
+        )
         return state, enforcer, run_logger
 
     def _call_llm_within_budget(
@@ -127,6 +176,12 @@ class BaseAgent(ABC):
 
         state.usage.total_tokens += resp.usage.total_tokens
         enforcer.refresh_elapsed()
+        self._emit(
+            "llm_call",
+            model_name=resp.model_name,
+            total_tokens=resp.usage.total_tokens,
+            finish_reason=resp.finish_reason,
+        )
         return resp
 
     def _execute_tool_calls(
@@ -183,6 +238,7 @@ class BaseAgent(ABC):
             )
             state.tool_history.append(rec)
             records.append(rec)
+            self._emit_tool_call(rec, result.rows)
             messages.append(
                 Message(
                     role="tool",
@@ -192,6 +248,22 @@ class BaseAgent(ABC):
                 )
             )
         return records
+
+    def _emit_tool_call(self, rec: ToolCallRecord, rows: Sequence[dict[str, Any]]) -> None:
+        self._emit(
+            "tool_call",
+            step=rec.step,
+            query_id=rec.query_id,
+            tool_name=rec.tool_name,
+            arguments=rec.arguments,
+            ok=rec.ok,
+            row_count=rec.row_count,
+            truncated=rec.truncated,
+            error=rec.error,
+            source_record_ids=[
+                str(r.get("source_record_id")) for r in rows if r.get("source_record_id")
+            ][:50],
+        )
 
     def _save_step(
         self, run_logger: RunLogger | None, step: int, state: InvestigationState
@@ -208,6 +280,12 @@ class BaseAgent(ABC):
         report_json_text: str | None = None,
     ) -> InvestigationState:
         enforcer.refresh_elapsed()
+        self._emit(
+            "run_finished",
+            stop_reason=state.stop_reason,
+            stop_detail=state.stop_detail,
+            usage=state.usage.model_dump(mode="json"),
+        )
         if run_logger is not None:
             run_logger.save_final(
                 state,

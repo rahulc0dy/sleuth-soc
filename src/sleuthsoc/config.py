@@ -10,6 +10,9 @@ class Config(BaseModel):
     """Unified experiment and runtime configuration shared across all agents."""
 
     model_name: str
+    # Tried in order when the primary model is rate-limited, unavailable, or removed.
+    # Every call records which model actually answered (see llm_calls.jsonl).
+    fallback_models: list[str] = Field(default_factory=list)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tool_calls: int = Field(default=15, ge=1)
     db_path: str = "data/telemetry.db"
@@ -28,6 +31,34 @@ class Config(BaseModel):
     max_window_hours: int = Field(default=168, ge=1)
     query_timeout_s: float = Field(default=5.0, gt=0.0)
     runs_dir: str = "runs"
+
+    # Optional attribution headers recommended by OpenRouter; ignored by other providers.
+    app_name: str | None = "SleuthSOC"
+    app_url: str | None = None
+
+    @field_validator("model_name")
+    @classmethod
+    def _reject_router_aliases(cls, v: str) -> str:
+        # Router aliases send each call to a different model, which makes runs
+        # impossible to reproduce or compare. Pin concrete model IDs instead.
+        if v.strip() in {"openrouter/free", "openrouter/auto"}:
+            raise ValueError(
+                f"model_name {v!r} is a router alias that changes model per call. "
+                "Pin a concrete model ID (e.g. 'google/gemma-4-31b-it:free') and list "
+                "alternatives in fallback_models."
+            )
+        return v.strip()
+
+    def provider_headers(self) -> dict[str, str]:
+        """Extra HTTP headers for the provider (OpenRouter attribution only)."""
+        if "openrouter.ai" not in self.base_url:
+            return {}
+        headers: dict[str, str] = {}
+        if self.app_name:
+            headers["X-Title"] = self.app_name
+        if self.app_url:
+            headers["HTTP-Referer"] = self.app_url
+        return headers
 
     @field_validator("base_url")
     @classmethod

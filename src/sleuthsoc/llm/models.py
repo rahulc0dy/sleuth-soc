@@ -85,6 +85,8 @@ class LLMCallLog(BaseModel):
     call_id: str
     timestamp_utc: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     model_name: str
+    requested_model: str | None = None
+    fallback_used: bool = False
     temperature: float
     prompt_version: str
     latency_ms: float = Field(ge=0.0)

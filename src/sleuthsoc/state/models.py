@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field
 
 from sleuthsoc.config import Config
 
-StopReason = Literal["resolved", "budget_exhausted", "insufficient_evidence", "error"]
+StopReason = Literal[
+    "resolved", "escalate", "budget_exhausted", "insufficient_evidence", "error"
+]
 HypothesisStatus = Literal["active", "supported", "weakened", "refuted", "inconclusive"]
 
 
@@ -189,7 +191,7 @@ class ToolCallRecord(BaseModel):
 class InvestigationState(BaseModel):
     """Serialisable, versioned snapshot of an ongoing or completed investigation."""
 
-    schema_version: str = "1.1.0"
+    schema_version: str = "1.2.0"
     investigation_id: str = Field(min_length=1)
     run_id: str | None = None
     agent_name: str = Field(min_length=1)
@@ -209,6 +211,10 @@ class InvestigationState(BaseModel):
     reasoning_summaries: list[str] = Field(default_factory=list)
     final_report: str = ""
     stop_reason: StopReason | None = None
+    # Free-text explanation of how the stop reason was reached (e.g. code override).
+    stop_detail: str | None = None
+    # Latest deterministic resolution check: "open" | "resolved" | "conflict".
+    resolution_status: str | None = None
 
     def budget_exhausted_reason(self) -> str | None:
         """Return a human-readable reason if any budget cap is reached, else None."""
