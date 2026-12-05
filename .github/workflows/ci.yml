@@ -63,7 +63,7 @@ jobs:
       - name: Smoke-test the API in the image
         run: |
           docker run -d --name sleuthsoc -p 127.0.0.1:8000:8000 sleuthsoc:ci
+          trap 'docker logs sleuthsoc; docker rm -f sleuthsoc >/dev/null' EXIT
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:8000/api/health && break; sleep 1; done
-          curl -fs http://127.0.0.1:8000/api/health
-          curl -fs http://127.0.0.1:8000/ | grep -q '<div id="root">'
-          docker rm -f sleuthsoc
+          curl -fsS http://127.0.0.1:8000/api/health
+          curl -fsS http://127.0.0.1:8000/ | grep -q '<div id="root">'

@@ -13,8 +13,8 @@ data/lab/*/build/
 data/alerts.jsonl
 data/*.ocsf.jsonl
 data/lab/*/raw/
-cases/
+/cases/
 eval/results/
 web/node_modules/
 web/dist/
-study/
+/study/
