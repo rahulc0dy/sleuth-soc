@@ -7,9 +7,8 @@ from pathlib import Path
 
 from sleuthsoc.agents.base import InvestigationRequest
 from sleuthsoc.agents.evidence_agent import EvidenceGroundedAgent
-from sleuthsoc.agents.plan_execute import PlanExecuteAgent
-from sleuthsoc.agents.react import ReActAgent
 from sleuthsoc.config import load_config, validate_live_config
+from sleuthsoc.detection.alerts import read_alerts_jsonl
 from sleuthsoc.eval.metrics import evaluate_investigation
 from sleuthsoc.ingest.pipeline import (
     build_db_from_jsonl,
@@ -17,10 +16,8 @@ from sleuthsoc.ingest.pipeline import (
     load_ground_truth,
 )
 from sleuthsoc.llm.client import create_llm_client
-from sleuthsoc.state.models import Budget
+from sleuthsoc.service import build_agent, write_audit_log
 from sleuthsoc.tools.audit import AuditLogger
-from sleuthsoc.tools.registry import build_default_registry
-from sleuthsoc.tools.telemetry import TelemetryToolbox
 
 
 def configure_logging(verbose: bool = False) -> None:
@@ -55,6 +52,12 @@ def main(argv: list[str] | None = None) -> None:
         help="Scenario ID with ground truth under data/ground_truth/<scenario>.json.",
     )
     parser.add_argument("--alert", default=None, help="Security alert / investigation objective.")
+    parser.add_argument(
+        "--alert-id",
+        default=None,
+        help="Investigate one alert from --alerts-file (see scripts/generate_alerts.py).",
+    )
+    parser.add_argument("--alerts-file", default="data/alerts.jsonl", help="Alerts JSONL file.")
     parser.add_argument("--start-utc", default=None, help="Optional initial window start (ISO UTC).")
     parser.add_argument("--end-utc", default=None, help="Optional initial window end (ISO UTC).")
     parser.add_argument("--verbose", action="store_true", help="Enable structured debug logging.")
@@ -79,38 +82,45 @@ def main(argv: list[str] | None = None) -> None:
         if gt_path.exists():
             gt = load_ground_truth(gt_path)
 
-    seed_alert = args.alert or (
-        gt.seed_alert
-        if gt
-        else "Investigate anomalous host, authentication, process, DNS, and network telemetry."
-    )
+    alert = None
+    if args.alert_id:
+        alert = next(
+            (a for a in read_alerts_jsonl(args.alerts_file) if a.alert_id == args.alert_id), None
+        )
+        if alert is None:
+            parser.error(f"Alert {args.alert_id!r} not found in {args.alerts_file}")
+
+    if args.alert:
+        seed_alert = args.alert
+    elif alert is not None:
+        seed_alert = alert.seed_alert_text()
+    elif gt is not None:
+        seed_alert = gt.seed_alert
+    else:
+        seed_alert = "Investigate anomalous host, authentication, process, DNS, and network telemetry."
+
     if args.start_utc and args.end_utc:
         time_window = (args.start_utc, args.end_utc)
+    elif alert is not None:
+        time_window = alert.investigation_window()
     elif gt is not None:
         time_window = gt.time_window_utc
     else:
         time_window = None
 
-    inv_id = args.scenario or (Path(args.ingest_jsonl).stem if args.ingest_jsonl else "adhoc")
-    audit_logger = AuditLogger()
-    toolbox = TelemetryToolbox(
-        db_path,
-        max_rows_per_query=cfg.max_rows_per_query,
-        max_window_hours=cfg.max_window_hours,
-        query_timeout_s=cfg.query_timeout_s,
+    inv_id = (
+        args.scenario
+        or args.alert_id
+        or (Path(args.ingest_jsonl).stem if args.ingest_jsonl else "adhoc")
     )
-    registry = build_default_registry(toolbox, audit_logger=audit_logger)
-    budget = Budget.from_config(cfg)
-    llm = create_llm_client(cfg)
-
-    if args.agent == "react":
-        agent = ReActAgent(llm=llm, registry=registry, budget=budget, runs_dir=cfg.runs_dir)
-    elif args.agent == "plan_execute":
-        agent = PlanExecuteAgent(llm=llm, registry=registry, budget=budget, runs_dir=cfg.runs_dir)
-    else:
-        agent = EvidenceGroundedAgent(
-            llm=llm, registry=registry, budget=budget, runs_dir=cfg.runs_dir
-        )
+    audit_logger = AuditLogger()
+    agent = build_agent(
+        cfg,
+        args.agent,
+        db_path=db_path,
+        llm=create_llm_client(cfg),
+        audit_logger=audit_logger,
+    )
 
     state = agent.run(
         InvestigationRequest(
@@ -122,14 +132,11 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     # Flush audit log inside the generated run folder.
-    if state.run_id:
-        audit_file = Path(cfg.runs_dir) / state.run_id / "audit.jsonl"
-        audit_file.write_text(
-            "\n".join(e.model_dump_json() for e in audit_logger.entries) + "\n",
-            encoding="utf-8",
-        )
+    write_audit_log(cfg.runs_dir, state, audit_logger)
 
     print(state.final_report)
+    if state.stop_detail:
+        print(f"\nStop detail: {state.stop_detail}")
     if state.run_id:
         print(f"\nArtifacts saved under: {Path(cfg.runs_dir) / state.run_id}")
 
