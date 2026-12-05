@@ -1,12 +1,12 @@
-"""Safe read-only telemetry tools backed by SQLite URI mode=ro."""
+"""Safe read-only telemetry tools over a pluggable QueryBackend (SQLite by default)."""
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from sleuthsoc.tools.db import MAX_ROWS, execute_readonly_query, open_readonly
+from sleuthsoc.tools.backend import QueryBackend, SQLiteBackend
+from sleuthsoc.tools.db import MAX_ROWS
 from sleuthsoc.tools.schemas import (
     ALLOWED_TABLES,
     FindRelatedEntitiesArgs,
@@ -92,24 +92,40 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
 }
 
 
+# Upper bound on process rows scanned when rebuilding one host's process tree.
+PROCESS_TREE_SCAN_CAP = 5000
+
+
 class TelemetryToolbox:
-    """Bounded, read-only query methods over the offline telemetry SQLite store."""
+    """Bounded, read-only query methods over a canonical telemetry backend.
+
+    Pass either a SQLite path (the default backend) or any ``QueryBackend``.
+    """
 
     def __init__(
         self,
-        db_path: str | Path,
+        db_path: str | Path | QueryBackend | None = None,
         *,
+        backend: QueryBackend | None = None,
         max_rows_per_query: int = 100,
         max_window_hours: int = 168,
         query_timeout_s: float = 5.0,
     ) -> None:
-        self.db_path = Path(db_path)
+        if isinstance(db_path, QueryBackend):
+            backend, db_path = db_path, None
+        if backend is None:
+            if db_path is None:
+                raise ValueError("Provide a SQLite db_path or a QueryBackend.")
+            backend = SQLiteBackend(db_path, query_timeout_s=query_timeout_s)
+        self.backend = backend
+        self.db_path = Path(db_path) if db_path is not None else None
         self.max_rows_per_query = min(max_rows_per_query, MAX_ROWS)
         self.max_window_hours = max_window_hours
         self.query_timeout_s = query_timeout_s
 
-    def _connect(self) -> sqlite3.Connection:
-        return open_readonly(self.db_path)
+    def get_record(self, table: str, event_id: str) -> dict[str, Any] | None:
+        """Fetch one full canonical row (with raw_payload) for citation lookups."""
+        return self.backend.get_record(table, event_id)
 
     def _effective_limit(self, requested: int, max_rows_override: int | None = None) -> int:
         cap = min(requested, self.max_rows_per_query, MAX_ROWS)
@@ -129,44 +145,26 @@ class TelemetryToolbox:
     ) -> tuple[list[dict[str, Any]], bool]:
         """Return schema metadata for one allow-listed table or all tables."""
         targets = [args.table_name] if args.table_name else list(ALLOWED_TABLES)
-        conn = self._connect()
-        try:
-            existing = {
-                r["name"]
-                for r in execute_readonly_query(
-                    conn,
-                    "SELECT name FROM sqlite_master WHERE type = 'table'",
-                    timeout_s=self.query_timeout_s,
-                )
-            }
-            rows: list[dict[str, Any]] = []
-            for table in targets:
-                if table not in existing:
-                    continue
-                pragma_rows = execute_readonly_query(
-                    conn,
-                    f"PRAGMA table_info({table})",
-                    timeout_s=self.query_timeout_s,
-                )
-                meta = _TABLE_DEFINITIONS[table]
-                rows.append(
-                    {
-                        "source_record_id": f"schema:{table}",
-                        "source_table": table,
-                        "description": meta["description"],
-                        "indexed_columns": meta["indexed"],
-                        "columns": [
-                            {"name": c["name"], "type": c["type"]}
-                            for c in pragma_rows
-                            if c["name"] != "raw_payload"
-                        ],
-                    }
-                )
-            if max_rows_override is not None and len(rows) > max_rows_override:
-                return rows[:max_rows_override], True
-            return rows, False
-        finally:
-            conn.close()
+        existing = set(self.backend.tables())
+        rows: list[dict[str, Any]] = []
+        for table in targets:
+            if table not in existing:
+                continue
+            meta = _TABLE_DEFINITIONS[table]
+            rows.append(
+                {
+                    "source_record_id": f"schema:{table}",
+                    "source_table": table,
+                    "description": meta["description"],
+                    "indexed_columns": meta["indexed"],
+                    "columns": [
+                        c for c in self.backend.columns(table) if c["name"] != "raw_payload"
+                    ],
+                }
+            )
+        if max_rows_override is not None and len(rows) > max_rows_override:
+            return rows[:max_rows_override], True
+        return rows, False
 
     def search_auth_events(
         self, args: SearchAuthArgs, *, max_rows_override: int | None = None
@@ -312,22 +310,16 @@ class TelemetryToolbox:
         self._enforce_window_cap(args.window_hours())
         eff_limit = self._effective_limit(args.limit, max_rows_override)
 
-        conn = self._connect()
-        try:
-            cols = ", ".join(_TABLE_DEFINITIONS["process_events"]["columns"])
-            sql = (
-                f"SELECT {cols} FROM process_events "
-                "WHERE host_id = ? AND timestamp_utc BETWEEN ? AND ? "
-                "ORDER BY timestamp_utc"
-            )
-            all_host_procs = execute_readonly_query(
-                conn,
-                sql,
-                (args.host_id, args.start_utc, args.end_utc),
-                timeout_s=self.query_timeout_s,
-            )
-        finally:
-            conn.close()
+        all_host_procs = self.backend.search(
+            "process_events",
+            columns=_TABLE_DEFINITIONS["process_events"]["columns"],
+            filters=[("host_id", args.host_id)],
+            start_utc=args.start_utc,
+            end_utc=args.end_utc,
+            limit=PROCESS_TREE_SCAN_CAP + 1,
+        )
+        scan_truncated = len(all_host_procs) > PROCESS_TREE_SCAN_CAP
+        all_host_procs = all_host_procs[:PROCESS_TREE_SCAN_CAP]
 
         by_guid: dict[str, dict[str, Any]] = {}
         children_of: dict[str, list[dict[str, Any]]] = {}
@@ -366,7 +358,7 @@ class TelemetryToolbox:
             row["source_record_id"] = row["event_id"]
             row["source_table"] = "process_events"
 
-        truncated = len(ordered) > eff_limit
+        truncated = scan_truncated or len(ordered) > eff_limit
         return ordered[:eff_limit], truncated
 
     def find_related_entities(
@@ -499,30 +491,22 @@ class TelemetryToolbox:
         self._enforce_window_cap(window_hours)
         eff_limit = self._effective_limit(limit, max_rows_override)
 
-        clauses = ["timestamp_utc BETWEEN ? AND ?"]
-        params: list[Any] = [start_utc, end_utc]
         allowed_cols = set(_TABLE_DEFINITIONS[table]["columns"])
+        active: list[tuple[str, Any]] = []
         for col, val in filters:
             if val is not None:
                 if col not in allowed_cols:
                     raise ValueError(f"Disallowed filter column '{col}' for {table}")
-                clauses.append(f"{col} = ?")
-                params.append(val)
+                active.append((col, val))
 
-        col_list = ", ".join(columns)
-        where_sql = " AND ".join(clauses)
-        sql = (
-            f"SELECT {col_list} FROM {table} "
-            f"WHERE {where_sql} "
-            "ORDER BY timestamp_utc, event_id LIMIT ?"
+        rows = self.backend.search(
+            table,
+            columns=list(columns),
+            filters=active,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            limit=eff_limit + 1,
         )
-        params.append(eff_limit + 1)
-
-        conn = self._connect()
-        try:
-            rows = execute_readonly_query(conn, sql, params, timeout_s=self.query_timeout_s)
-        finally:
-            conn.close()
 
         truncated = len(rows) > eff_limit
         trimmed = rows[:eff_limit]

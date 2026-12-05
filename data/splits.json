@@ -1,12 +1,33 @@
 {
-  "frozen_at": "2026-11-29",
-  "curated": [
-    "rdp_powershell_lateral"
-  ],
-  "dev": [
-    "dev_benign_admin",
-    "dev_dns_exfil"
-  ],
-  "test": [],
-  "notes": "Add held-out OTRF scenarios to test before running frozen benchmark comparisons."
+  "version": 2,
+  "frozen_at": "2026-12-05",
+  "campaigns": {
+    "toy-rdp-lateral": {
+      "split": "curated",
+      "provenance": "synthetic",
+      "scenarios": ["rdp_powershell_lateral"],
+      "source": "data/curated/rdp_powershell_lateral",
+      "notes": "Hand-written planted incident. Regression tests only; never report as a result."
+    },
+    "toy-sysmon-sample": {
+      "split": "curated",
+      "provenance": "synthetic",
+      "scenarios": ["sysmon_rdp_sample"],
+      "source": "data/curated/sysmon_rdp_sample.jsonl",
+      "notes": "Hand-written records in Sysmon/Security JSON format to exercise the adapter."
+    },
+    "toy-benign-admin": {
+      "split": "dev",
+      "provenance": "synthetic",
+      "scenarios": ["dev_benign_admin"],
+      "source": "data/curated/dev_benign_admin"
+    },
+    "toy-dns-exfil": {
+      "split": "dev",
+      "provenance": "synthetic",
+      "scenarios": ["dev_dns_exfil"],
+      "source": "data/curated/dev_dns_exfil"
+    }
+  },
+  "notes": "No test campaigns yet. Add public-dataset and lab campaigns, then freeze before any tuning. Synthetic campaigns must never appear in reported results."
 }

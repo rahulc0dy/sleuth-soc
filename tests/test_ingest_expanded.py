@@ -10,7 +10,7 @@ from sleuthsoc.ingest import (
     build_db_from_jsonl,
     build_telemetry_db,
     load_ground_truth,
-    load_splits,
+    load_split_config,
 )
 from sleuthsoc.ingest.models import DnsEvent, NetworkEvent, ProcessEvent
 
@@ -128,8 +128,19 @@ def test_ground_truth_ids_exist_in_built_database(telemetry_db):
 
 
 def test_splits_file_has_sections():
-    splits = load_splits(SPLITS_PATH)
-    assert "rdp_powershell_lateral" in splits["curated"]
-    assert "dev_benign_admin" in splits["dev"]
-    assert "dev_dns_exfil" in splits["dev"]
-    assert splits["test"] == []
+    splits = load_split_config(SPLITS_PATH)
+    assert "rdp_powershell_lateral" in splits.scenarios("curated")
+    assert "dev_benign_admin" in splits.scenarios("dev")
+    assert "dev_dns_exfil" in splits.scenarios("dev")
+    assert splits.scenarios("test") == []
+    # Every committed campaign today is synthetic and must be labelled as such.
+    assert {c.provenance for c in splits.campaigns.values()} == {"synthetic"}
+
+
+def test_ground_truth_campaigns_match_split_config():
+    splits = load_split_config(SPLITS_PATH)
+    for path in sorted(GT_DIR.glob("*.json")):
+        gt = load_ground_truth(path)
+        assert splits.campaign_of(gt.scenario_id) == gt.campaign_id
+        assert splits.split_of(gt.scenario_id) == gt.split
+        assert gt.provenance == splits.campaigns[gt.campaign_id].provenance
