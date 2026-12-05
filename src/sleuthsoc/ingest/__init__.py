@@ -17,11 +17,13 @@ from sleuthsoc.ingest.pipeline import (
     load_splits,
 )
 from sleuthsoc.ingest.schema import SCHEMA
+from sleuthsoc.ingest.splits import Campaign, SplitConfig, load_split_config
 from sleuthsoc.ingest.timeutil import to_utc
 
 __all__ = [
     "SCHEMA",
     "AuthEvent",
+    "Campaign",
     "DnsEvent",
     "ExpectedEdge",
     "GroundTruthScenario",
@@ -29,11 +31,13 @@ __all__ = [
     "NormalisedEvent",
     "OtrfAdapter",
     "ProcessEvent",
+    "SplitConfig",
     "SysmonAdapter",
     "build_db_from_jsonl",
     "build_telemetry_db",
     "ingest_sysmon_jsonl",
     "load_ground_truth",
+    "load_split_config",
     "load_splits",
     "to_utc",
 ]

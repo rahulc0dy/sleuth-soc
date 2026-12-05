@@ -1,5 +1,11 @@
 """Safe read-only telemetry tools, validation schemas, and audit logging."""
 from sleuthsoc.tools.audit import AuditEntry, AuditLogger
+from sleuthsoc.tools.backend import (
+    BackendError,
+    InMemoryBackend,
+    QueryBackend,
+    SQLiteBackend,
+)
 from sleuthsoc.tools.db import (
     MAX_ROWS,
     execute_readonly_query,
@@ -18,6 +24,10 @@ __all__ = [
     "MAX_ROWS",
     "AuditEntry",
     "AuditLogger",
+    "BackendError",
+    "InMemoryBackend",
+    "QueryBackend",
+    "SQLiteBackend",
     "RegisteredTool",
     "TelemetryToolbox",
     "ToolRegistry",

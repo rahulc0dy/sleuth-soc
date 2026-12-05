@@ -4,25 +4,47 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sleuthsoc"
-version = "0.1.0"
-description = "Evidence-grounded autonomous cyber threat investigation agent"
+version = "0.3.0"
+description = "Evidence-grounded cyber threat investigation agent with verified, citable reports"
+readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = [
     "pandas>=2.0",
     "pydantic>=2.0",
+    "pyyaml>=6.0",
 ]
+
+[project.optional-dependencies]
+# JSON API for the web UI: `pip install -e ".[api]"` or `uv sync --extra api`
+api = [
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+dev = ["pytest>=7"]
 
 [project.scripts]
 sleuthsoc = "sleuthsoc.cli:main"
-
-[project.optional-dependencies]
-dev = ["pytest>=7"]
+sleuthsoc-api = "sleuthsoc.api.app:main"
+sleuthsoc-triage = "sleuthsoc.triage_cli:triage_main"
+sleuthsoc-poll = "sleuthsoc.triage_cli:poll_main"
+sleuthsoc-eval = "sleuthsoc.eval.cli:main"
+sleuthsoc-mcp = "sleuthsoc.mcp.server:main"
+sleuthsoc-shadow = "sleuthsoc.shadow.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
 
 [dependency-groups]
 dev = [

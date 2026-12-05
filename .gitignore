@@ -8,3 +8,13 @@ runs/*
 !runs/.gitkeep
 data/raw/*
 !data/raw/.gitkeep
+*.db.ingest.json
+data/lab/*/build/
+data/alerts.jsonl
+data/*.ocsf.jsonl
+data/lab/*/raw/
+/cases/
+eval/results/
+web/node_modules/
+web/dist/
+/study/

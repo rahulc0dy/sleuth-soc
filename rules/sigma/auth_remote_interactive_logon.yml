@@ -1,0 +1,19 @@
+title: Remote interactive logon
+id: sleuthsoc-auth-0002
+status: experimental
+description: Any successful RDP logon (type 10). Broad on purpose; most hits are benign admin work.
+author: SleuthSOC
+tags:
+  - attack.lateral-movement
+  - attack.t1021.001
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4624
+    LogonType: 10
+  condition: selection
+falsepositives:
+  - Routine administration from jump hosts
+level: low

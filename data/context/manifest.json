@@ -1,0 +1,5 @@
+{
+  "as_of": "2026-11-01T00:00:00Z",
+  "provenance": "synthetic",
+  "description": "Hand-written organisation context for the bundled synthetic toy scenarios. For tests and demos only. Real deployments point context_dir at exports from their own asset inventory, directory, allowlist and case system."
+}

@@ -25,7 +25,26 @@ from sleuthsoc.llm.models import (
 
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
 _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+# Status codes after which trying the next configured model is reasonable: rate limits,
+# provider outages, and "model not found / no longer free" responses.
+_FALLBACK_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 MAX_RESPONSE_BYTES = 2_000_000
+
+
+class LLMHTTPError(RuntimeError):
+    """HTTP error from the model endpoint, carrying the status code."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class LLMNetworkError(RuntimeError):
+    """Network-level failure (DNS, connection refused, TLS) reaching the endpoint."""
+
+
+class AllModelsFailedError(RuntimeError):
+    """Every configured model (primary and fallbacks) failed for one request."""
 
 
 def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, base_backoff_s: float) -> float:
@@ -68,9 +87,9 @@ def _default_transport(
             if exc.code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
                 sleep_fn(_retry_delay_seconds(exc, attempt, base_backoff_s))
                 continue
-            raise RuntimeError(f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
+            raise LLMHTTPError(exc.code, f"LLM HTTP {exc.code} from {url}: {err_body}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"LLM network error calling {url}: {exc.reason}") from exc
+            raise LLMNetworkError(f"LLM network error calling {url}: {exc.reason}") from exc
     raise RuntimeError(f"LLM request failed after {max_retries} retries: {url}")
 
 
@@ -87,12 +106,16 @@ class OpenAICompatibleClient(LLMClient):
         seed: int | None = 42,
         timeout_s: float = 60.0,
         transport: TransportFn | None = None,
+        fallback_models: Sequence[str] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         if not model_name or model_name == "REPLACE_ME_IN_PHASE_1":
             raise ValueError(
                 "Configure a real model_name in config.json before using OpenAICompatibleClient."
             )
         self.model_name = model_name
+        self.fallback_models = [m for m in (fallback_models or []) if m and m != model_name]
+        self._extra_headers = dict(extra_headers or {})
         self._api_key = api_key
         self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self.temperature = temperature
@@ -115,40 +138,60 @@ class OpenAICompatibleClient(LLMClient):
         eff_timeout = min(self.timeout_s, timeout_s) if timeout_s is not None else self.timeout_s
         if eff_timeout <= 0:
             raise TimeoutError("Investigation deadline reached before LLM call.")
-        payload: dict[str, Any] = {
-            "model": self.model_name,
+        base_payload: dict[str, Any] = {
             "messages": [m.to_openai_message() for m in messages],
             "temperature": eff_temp,
         }
         if self.seed is not None and "generativelanguage.googleapis.com" not in self._endpoint:
-            payload["seed"] = self.seed
+            base_payload["seed"] = self.seed
         if tools:
-            payload["tools"] = [t.to_openai_tool() for t in tools]
-            payload["tool_choice"] = "auto"
+            base_payload["tools"] = [t.to_openai_tool() for t in tools]
+            base_payload["tool_choice"] = "auto"
 
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
+            **self._extra_headers,
         }
 
-        t0 = time.perf_counter()
-        raw = self._transport(self._endpoint, headers, payload, eff_timeout)
-        latency_ms = (time.perf_counter() - t0) * 1000.0
+        candidates = [self.model_name, *self.fallback_models]
+        failures: list[str] = []
+        for idx, model in enumerate(candidates):
+            payload = {"model": model, **base_payload}
+            t0 = time.perf_counter()
+            try:
+                raw = self._transport(self._endpoint, headers, payload, eff_timeout)
+            except LLMHTTPError as exc:
+                failures.append(f"{model}: HTTP {exc.status_code}")
+                if exc.status_code in _FALLBACK_STATUS_CODES and idx < len(candidates) - 1:
+                    continue
+                if len(candidates) > 1:
+                    raise AllModelsFailedError(
+                        f"All configured models failed: {'; '.join(failures)}. Last error: {exc}"
+                    ) from exc
+                raise
+            except LLMNetworkError:
+                # A network failure affects every model on the same endpoint; do not loop.
+                raise
+            latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        resp = _parse_chat_completion(raw, default_model=self.model_name)
-        self._logs.append(
-            LLMCallLog(
-                call_id=f"llm-{len(self._logs) + 1:04d}",
-                model_name=resp.model_name,
-                temperature=eff_temp,
-                prompt_version=prompt_version,
-                latency_ms=round(latency_ms, 2),
-                usage=resp.usage,
-                finish_reason=resp.finish_reason,
-                tool_call_names=[tc.name for tc in resp.tool_calls],
+            resp = _parse_chat_completion(raw, default_model=model)
+            self._logs.append(
+                LLMCallLog(
+                    call_id=f"llm-{len(self._logs) + 1:04d}",
+                    model_name=resp.model_name,
+                    requested_model=model,
+                    fallback_used=idx > 0,
+                    temperature=eff_temp,
+                    prompt_version=prompt_version,
+                    latency_ms=round(latency_ms, 2),
+                    usage=resp.usage,
+                    finish_reason=resp.finish_reason,
+                    tool_call_names=[tc.name for tc in resp.tool_calls],
+                )
             )
-        )
-        return resp
+            return resp
+        raise AllModelsFailedError(f"No model produced a response: {'; '.join(failures)}")
 
     @property
     def call_logs(self) -> list[LLMCallLog]:
@@ -225,4 +268,6 @@ def create_llm_client(
         temperature=config.temperature,
         seed=config.seed,
         transport=transport,
+        fallback_models=config.fallback_models,
+        extra_headers=config.provider_headers(),
     )

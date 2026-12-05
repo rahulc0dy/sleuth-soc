@@ -1,0 +1,9 @@
+{
+  "campaign_id": "lab-example",
+  "description": "Example plan. Each entry is executed by Invoke-LabEmulation.ps1 on the named host.",
+  "steps": [
+    {"technique_id": "T1059.001", "test_numbers": [1], "host": "WS01", "pause_after_s": 600},
+    {"technique_id": "T1082", "test_numbers": [1], "host": "WS01", "pause_after_s": 900},
+    {"technique_id": "T1135", "test_numbers": [2], "host": "WS02", "pause_after_s": 600}
+  ]
+}

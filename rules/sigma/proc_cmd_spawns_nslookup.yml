@@ -1,0 +1,21 @@
+title: Command shell spawns nslookup
+id: sleuthsoc-proc-0002
+status: experimental
+description: cmd.exe launching nslookup.exe, seen in DNS reconnaissance and DNS tunnelling staging.
+author: SleuthSOC
+tags:
+  - attack.discovery
+  - attack.t1016
+  - attack.command-and-control
+  - attack.t1071.004
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    ParentImage|endswith: '\cmd.exe'
+    Image|endswith: '\nslookup.exe'
+  condition: selection
+falsepositives:
+  - Administrators troubleshooting name resolution
+level: medium

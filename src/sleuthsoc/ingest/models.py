@@ -145,6 +145,11 @@ class GroundTruthScenario(BaseModel):
     title: str = Field(min_length=1)
     split: Literal["dev", "test", "curated"] = "dev"
     task_type: Literal["seeded", "open_ended", "benign"]
+    campaign_id: str | None = None
+    # Where the data came from: synthetic | public | lab | pilot | unknown
+    provenance: str = "unknown"
+    # How labels were produced, e.g. "hand-authored", "emulation-run-log", "sigma-derived"
+    label_source: str = "unknown"
     source: str = Field(min_length=1)
     license: str = Field(min_length=1)
     seed_alert: str = Field(min_length=1)

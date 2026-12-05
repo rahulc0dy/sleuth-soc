@@ -1,0 +1,6 @@
+user_id,display_name,department,title,groups,privileged,service_account,enabled,manager
+U01,Asha Rao,Finance,Accountant,Finance-Users,false,false,true,
+U02,Ben Cole,Engineering,Engineer,Eng-Users,false,false,true,
+U03,Chen Wei,Engineering,Engineer,Eng-Users,false,false,true,
+U17,Dana Ortiz,HR,HR Partner,HR-Users,false,false,true,
+U22,Maya Lin,IT-Ops,Systems Administrator,IT-Ops-Admins;Patch-Operators,true,false,true,

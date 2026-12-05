@@ -1,6 +1,17 @@
-"""Append-only audit logging with run/investigation attribution for every tool call."""
+"""Append-only, hash-chained audit logging with run attribution for every tool call.
+
+Each entry stores the hash of the previous entry (``prev_hash``) and its own
+hash (``entry_hash``) over a canonical JSON form. Editing, inserting or
+deleting an entry breaks the chain, which :func:`verify_audit_chain` detects.
+Deleting entries from the *end* leaves a valid shorter chain, so the final
+hash (``AuditLogger.head``) is also copied into the verdict and the exported
+case: keep that copy somewhere the run folder's owner cannot rewrite.
+"""
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +35,38 @@ class AuditEntry(BaseModel):
     row_count: int = Field(default=0, ge=0)
     returned_ids: list[str] = Field(default_factory=list)
     truncated: bool = False
+    prev_hash: str | None = None
+    entry_hash: str | None = None
+
+
+GENESIS_HASH = "0" * 64
+
+
+def _entry_digest(entry: AuditEntry, prev_hash: str) -> str:
+    body = entry.model_dump(mode="json", exclude={"prev_hash", "entry_hash"})
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(f"{prev_hash}|{canonical}".encode()).hexdigest()
+
+
+def verify_audit_chain(entries: Iterable[AuditEntry | dict]) -> tuple[bool, str]:
+    """Check every link of a hash chain. Returns ``(ok, head_hash_or_error)``."""
+    prev = GENESIS_HASH
+    for idx, raw in enumerate(entries, start=1):
+        entry = raw if isinstance(raw, AuditEntry) else AuditEntry.model_validate(raw)
+        if entry.prev_hash != prev:
+            return False, f"entry {idx} ({entry.query_id}): prev_hash does not match the previous entry"
+        if entry.entry_hash != _entry_digest(entry, prev):
+            return False, f"entry {idx} ({entry.query_id}): contents were changed after logging"
+        prev = entry.entry_hash
+    return True, prev
+
+
+def verify_audit_file(path: str | Path, expected_head: str | None = None) -> tuple[bool, str]:
+    lines = [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
+    ok, head = verify_audit_chain(lines)
+    if ok and expected_head is not None and head != expected_head:
+        return False, f"chain is intact but ends at {head}, not the recorded head {expected_head}"
+    return ok, head
 
 
 class AuditLogger:
@@ -56,12 +99,20 @@ class AuditLogger:
                 "investigation_id": entry.investigation_id or self.investigation_id,
                 "run_id": entry.run_id or self.run_id,
                 "model_name": entry.model_name or self.model_name,
+                "prev_hash": self.head,
+                "entry_hash": None,
             }
         )
+        enriched.entry_hash = _entry_digest(enriched, self.head)
         self._entries.append(enriched)
         if self._log_path is not None:
             with self._log_path.open("a", encoding="utf-8") as f:
                 f.write(enriched.model_dump_json() + "\n")
+
+    @property
+    def head(self) -> str:
+        """Hash of the newest entry (the genesis hash when empty)."""
+        return self._entries[-1].entry_hash if self._entries else GENESIS_HASH  # type: ignore[return-value]
 
     @property
     def entries(self) -> list[AuditEntry]:

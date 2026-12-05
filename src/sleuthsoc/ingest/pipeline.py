@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from sleuthsoc.ingest.adapters.sysmon import SysmonAdapter
+from sleuthsoc.ingest.loaders import find_raw_files, load_raw_file
 from sleuthsoc.ingest.models import GroundTruthScenario
 from sleuthsoc.ingest.schema import SCHEMA
 from sleuthsoc.ingest.timeutil import to_utc
@@ -104,10 +105,10 @@ def build_telemetry_db(
     extra_jsonl: list[Path] = []
     if curated_path.exists():
         extra_jsonl.extend(sorted(curated_path.glob("*.jsonl")))
-    if raw_dir is not None and Path(raw_dir).exists():
-        extra_jsonl.extend(sorted(Path(raw_dir).rglob("*.jsonl")))
     if jsonl_files:
         extra_jsonl.extend(Path(p) for p in jsonl_files)
+    raw_files = find_raw_files(raw_dir) if raw_dir is not None else []
+    ingest_report: dict[str, Any] = {"curated_dirs": [], "strict_jsonl": [], "raw_files": []}
 
     try:
         conn = sqlite3.connect(tmp_path)
@@ -129,14 +130,32 @@ def build_telemetry_db(
                             environment_id=scenario_name,
                         )
 
+                ingest_report["curated_dirs"].append(scenario_name)
+
             for jpath in extra_jsonl:
                 if jpath.exists():
-                    ingest_sysmon_jsonl(
+                    counts = ingest_sysmon_jsonl(
                         conn,
                         jpath,
                         scenario_id=jpath.stem,
                         environment_id=jpath.stem,
                     )
+                    ingest_report["strict_jsonl"].append({"file": str(jpath), "rows": counts})
+
+            for rpath in raw_files:
+                existing = _all_event_ids(conn)
+                result = load_raw_file(rpath, existing_ids=existing)
+                _insert_buckets(conn, result.buckets)
+                ingest_report["raw_files"].append(
+                    {"file": str(rpath), "scenario_id": result.scenario_id, **result.stats}
+                )
+                logger.info(
+                    "Ingested %s: %d rows (%d records failed, %d unsupported)",
+                    rpath,
+                    result.total_rows,
+                    result.stats.get("records_failed", 0),
+                    result.stats.get("records_skipped_unsupported", 0),
+                )
 
             _validate_database(conn)
             conn.commit()
@@ -144,6 +163,8 @@ def build_telemetry_db(
             conn.close()
 
         os.replace(tmp_path, target)
+        report_path = target.with_name(f"{target.name}.ingest.json")
+        report_path.write_text(json.dumps(ingest_report, indent=2, default=str), encoding="utf-8")
         logger.info("Atomically built telemetry database at %s", target)
         return target
     except Exception:
@@ -212,6 +233,25 @@ def ingest_sysmon_jsonl(
         )
         counts[table] = len(rows)
     return counts
+
+
+def _all_event_ids(conn: sqlite3.Connection) -> set[str]:
+    ids: set[str] = set()
+    for tbl in ("auth_events", "process_events", "network_events", "dns_events"):
+        ids.update(r[0] for r in conn.execute(f"SELECT event_id FROM {tbl}"))
+    return ids
+
+
+def _insert_buckets(conn: sqlite3.Connection, buckets: dict[str, list[dict[str, Any]]]) -> None:
+    for table, rows in buckets.items():
+        if not rows:
+            continue
+        cols = list(rows[0].keys())
+        placeholders = ", ".join("?" for _ in cols)
+        conn.executemany(
+            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders})",
+            [tuple(r.get(c) for c in cols) for r in rows],
+        )
 
 
 def _load_merged_users(conn: sqlite3.Connection, scenario_dirs: list[Path]) -> None:

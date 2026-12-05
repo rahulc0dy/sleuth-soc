@@ -1,0 +1,27 @@
+title: PowerShell launched with an encoded command
+id: sleuthsoc-proc-0001
+status: experimental
+description: PowerShell started with -enc / -EncodedCommand, a common way to hide script content.
+author: SleuthSOC
+tags:
+  - attack.execution
+  - attack.t1059.001
+  - attack.t1027
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+  selection_flag:
+    CommandLine|contains:
+      - ' -enc '
+      - ' -encodedcommand '
+      - ' -e '
+      - ' -ec '
+  condition: all of selection_*
+falsepositives:
+  - Management agents and installers that pass encoded scripts
+level: high
