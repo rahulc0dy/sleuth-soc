@@ -32,7 +32,7 @@ export function useLoad<T>(load: () => Promise<T>, key: string): Loaded<T> {
 
 /** Current location hash without the leading "#", e.g. "/cases/a-101". */
 export function useHashPath(): string {
-  const read = () => decodeURI(window.location.hash.replace(/^#/, "")) || "/cases";
+  const read = () => decodeURI(window.location.hash.replace(/^#/, "")) || "/overview";
   const [path, setPath] = useState(read);
   useEffect(() => {
     const onChange = () => setPath(read());

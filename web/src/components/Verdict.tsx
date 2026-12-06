@@ -1,5 +1,8 @@
+import { AlertTriangle, CheckCircle2, CircleHelp, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { Disposition, Verdict } from "../types";
+import { ConfidenceMeter } from "./Charts";
 import { RecordId } from "./Citations";
+import type { Tone } from "./EntityGraph";
 
 const LABEL: Record<Disposition, string> = {
   true_positive: "True positive",
@@ -8,32 +11,62 @@ const LABEL: Record<Disposition, string> = {
   undetermined: "Undetermined",
 };
 
+const STAMP: Record<Tone, string> = { malicious: "mal", benign: "ben", neutral: "und" };
+
+export function toneOf(d: Disposition | null | undefined): Tone {
+  if (d === "true_positive") return "malicious";
+  if (d === "benign_true_positive" || d === "false_positive") return "benign";
+  return "neutral";
+}
+
 export function DispositionBadge({ value }: { value: Disposition | null | undefined }) {
-  if (!value) return <span className="badge">-</span>;
-  return <span className={`badge d-${value}`}>{LABEL[value] ?? value}</span>;
+  if (!value) return <span className="badge quiet">pending</span>;
+  const Icon = value === "true_positive" ? ShieldAlert : value === "undetermined" ? CircleHelp : ShieldCheck;
+  return (
+    <span className={`badge d-${value}`}>
+      <Icon size={13} aria-hidden />
+      {LABEL[value] ?? value}
+    </span>
+  );
 }
 
 export function EscalateBadge({ value }: { value: boolean | null | undefined }) {
   if (value == null) return null;
-  return value ? <span className="badge esc">Escalate</span> : <span className="badge quiet">No escalation</span>;
+  return value ? (
+    <span className="badge esc">
+      <AlertTriangle size={13} aria-hidden /> Escalate
+    </span>
+  ) : (
+    <span className="badge quiet">
+      <CheckCircle2 size={13} aria-hidden /> No escalation
+    </span>
+  );
 }
 
+/** The verdict for the right-hand column. Next steps render separately as a checklist. */
 export function VerdictCard({ v }: { v: Verdict }) {
   const scope = Object.entries(v.scope).filter(([, xs]) => xs.length > 0);
   const overridden = v.model_disposition && v.model_disposition !== v.disposition;
   return (
-    <section className="card verdict">
-      <div className="row gap">
+    <section className="panel verdict">
+      <div className="panel-head">
+        <h3>Verdict</h3>
+        <span className={`stamp ${STAMP[toneOf(v.disposition)]}`}>{v.escalate ? "escalate" : "close"}</span>
+      </div>
+      <div className="row gap wrap">
         <DispositionBadge value={v.disposition} />
-        <span className={`badge c-${v.confidence}`}>{v.confidence} confidence</span>
         <EscalateBadge value={v.escalate} />
         {v.status === "not_investigated" && <span className="badge esc">Not investigated</span>}
+        <span className="grow" />
+        <span className="row gap small muted">
+          <ConfidenceMeter value={v.confidence} /> {v.confidence}
+        </span>
       </div>
-      <p className="summary">{v.summary || <span className="muted">No summary.</span>}</p>
+      <p className="summary">{v.summary || <span className="faint">No summary.</span>}</p>
       {v.error && <p className="error">Error: {v.error}</p>}
       {overridden && (
         <p className="note">
-          The model said <b>{v.model_disposition}</b>; the deterministic checks changed it. See the checks below.
+          The model said <b>{v.model_disposition}</b>; the code's checks changed it (see below).
         </p>
       )}
       <dl className="facts">
@@ -45,10 +78,11 @@ export function VerdictCard({ v }: { v: Verdict }) {
         <dt>Stop</dt>
         <dd>
           {v.stop_reason ?? "-"}
-          {v.resolution_status && <> · resolution {v.resolution_status}</>}
+          {v.resolution_status && <span className="faint"> · resolution {v.resolution_status}</span>}
         </dd>
         <dt>Effort</dt>
         <dd>
+          {v.agent_name && <>{v.agent_name} · </>}
           {v.tool_calls} tool calls · {v.cost.total_tokens.toLocaleString()} tokens · {v.elapsed_seconds.toFixed(1)} s ·{" "}
           {v.cost.cost_usd == null ? "cost unknown" : `$${v.cost.cost_usd.toFixed(4)}`}
         </dd>
@@ -58,7 +92,7 @@ export function VerdictCard({ v }: { v: Verdict }) {
             <dd>
               {scope.map(([k, xs]) => (
                 <div key={k}>
-                  <span className="muted">{k}:</span> {xs.join(", ")}
+                  <span className="faint">{k}:</span> <span className="mono">{xs.join(", ")}</span>
                 </div>
               ))}
             </dd>
@@ -75,11 +109,10 @@ export function VerdictCard({ v }: { v: Verdict }) {
           </>
         )}
       </dl>
-      <List title="Checks applied" items={v.checks} />
+      <List title="Checks the code applied" items={v.checks} />
       <List title="Gaps" items={v.gaps} />
-      <List title="Next steps for the analyst" items={v.next_steps} />
       {v.audit_head && (
-        <p className="muted small">
+        <p className="faint small" style={{ marginTop: 14 }}>
           Audit chain head <code>{v.audit_head.slice(0, 16)}…</code>
         </p>
       )}
@@ -90,13 +123,13 @@ export function VerdictCard({ v }: { v: Verdict }) {
 function List({ title, items }: { title: string; items: string[] }) {
   if (!items.length) return null;
   return (
-    <>
-      <h4>{title}</h4>
-      <ul>
+    <div className="sect">
+      <div className="eyebrow">{title}</div>
+      <ul className="clean">
         {items.map((x, i) => (
           <li key={i}>{x}</li>
         ))}
       </ul>
-    </>
+    </div>
   );
 }

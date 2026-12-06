@@ -133,6 +133,13 @@ class InvestigationService:
             "runs_dir": str(self.runs_dir),
             "context": self.context.summary() if self.context else None,
             "prefetch_context": self.config.prefetch_context,
+            # Which SIEM is configured; never the URL or credentials.
+            "siem": (
+                {"kind": self.config.siem.kind, "alert_index": self.config.siem.alert_index}
+                if self.config.siem
+                else None
+            ),
+            "alerts_loaded": bool(self.alerts_path and self.alerts_path.exists()),
             "autonomy_level": "L1: investigate and recommend; a human decides and acts",
         }
 

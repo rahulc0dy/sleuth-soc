@@ -44,7 +44,13 @@ def _script() -> list[LLMResponse]:
 
 @pytest.fixture
 def service(telemetry_db, tmp_path):
-    cfg = Config(model_name="fake/model", runs_dir=str(tmp_path / "runs"), db_path=str(telemetry_db))
+    # Every output dir in tmp_path: a default cases_dir would write into the repo's cases/.
+    cfg = Config(
+        model_name="fake/model",
+        runs_dir=str(tmp_path / "runs"),
+        cases_dir=str(tmp_path / "cases"),
+        db_path=str(telemetry_db),
+    )
     alerts_path = tmp_path / "alerts.jsonl"
     write_alerts_jsonl(generate_alerts(SQLiteBackend(telemetry_db), load_rules(ROOT / "rules" / "sigma")), alerts_path)
     return InvestigationService(
@@ -100,7 +106,29 @@ def test_job_from_alert_uses_alert_text(service):
     alert = service.list_alerts()[0]
     job = service.start(StartInvestigation(alert_id=alert.alert_id))
     _wait_done(service, job.job_id)
-    assert service.get_job(job.job_id).investigation_id == alert.alert_id
+    info = service.get_job(job.job_id)
+    assert info.investigation_id == alert.alert_id
+    # The case lands in the configured cases_dir and points at a run that exists.
+    case = service.get_case(alert.alert_id)
+    assert Path(service.config.cases_dir).is_dir() and case["verdict"]["run_id"] == info.run_id
+    assert service.get_run(info.run_id)["final_state"] is not None
+
+
+def test_evidence_events_feed_the_entity_graph(service):
+    """The live entity graph is built from `evidence` events; each record must carry its entities."""
+    job = service.start(StartInvestigation(scenario_id="dev_benign_admin"))
+    _wait_done(service, job.job_id)
+    events = service.events_since(job.job_id)
+    records = [r for e in events if e.type == "evidence" for r in e.data["records"]]
+    assert records, [e.type for e in events]
+    for r in records:
+        assert r["source_record_id"] and r["source_table"] and r["timestamp_utc"].endswith("Z")
+        assert all(":" in k for k in r["entities"])
+    keys = {k for r in records for k in r["entities"]}
+    assert {"host:W05", "user:U22"} <= keys
+    # The saved run has the same evidence, which the case and run pages draw.
+    saved = service.get_run(service.get_job(job.job_id).run_id)["final_state"]["evidence"]
+    assert {e["source_record_id"] for e in saved} == {r["source_record_id"] for r in records}
 
 
 def test_records_and_safety_checks(service):

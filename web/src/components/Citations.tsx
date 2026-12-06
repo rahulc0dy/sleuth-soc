@@ -37,13 +37,15 @@ function CitationPanel({ id, onClose }: { id: string; onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
-    <aside className="panel" aria-label={`Record ${id}`}>
+    <aside className="panel-side" aria-label={`Record ${id}`}>
       <header>
         <div>
-          <div className="muted small">Cited record</div>
-          <code>{id}</code>
+          <div className="eyebrow">Cited record</div>
+          <code style={{ fontSize: 15, fontWeight: 700 }}>{id}</code>
         </div>
-        <button onClick={onClose} aria-label="Close">×</button>
+        <button onClick={onClose} aria-label="Close">
+          Close
+        </button>
       </header>
       {error && <p className="error">{error}</p>}
       {!found && !error && <p className="muted">Loading…</p>}

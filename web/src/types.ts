@@ -46,8 +46,21 @@ export interface Health {
   model_name: string;
   fallback_models: string[];
   db_exists: boolean;
-  context: Record<string, unknown> | null;
+  context: Record<string, number | string | null> | null;
   autonomy_level?: string;
+  siem?: { kind: string; alert_index: string | null } | null;
+  alerts_loaded?: boolean;
+}
+
+/** One evidence-ledger record, as in final_state.evidence and `evidence` events. */
+export interface EvidenceItem {
+  source_record_id: string;
+  source_table: string;
+  timestamp_utc: string;
+  entities: string[];
+  observed_fact: string;
+  supports?: string[];
+  contradicts?: string[];
 }
 
 export interface Alert {
@@ -133,10 +146,11 @@ export interface Hypothesis {
   hypothesis_id: string;
   statement: string;
   status: string;
-  support_score: number;
-  contradict_score: number;
-  evidence_for: string[];
-  evidence_against: string[];
+  // Missing in runs saved before scoring existed.
+  support_score?: number;
+  contradict_score?: number;
+  evidence_for?: string[];
+  evidence_against?: string[];
 }
 
 export interface RunDetail {
@@ -145,7 +159,10 @@ export interface RunDetail {
   final_state: {
     stop_reason: string | null;
     stop_detail: string | null;
+    seed_alert?: string;
     hypotheses: Hypothesis[];
+    evidence?: EvidenceItem[];
+    entities?: { entity_type: string; entity_id: string; label: string | null }[];
     tool_history: { step: number; query_id: string; tool_name: string; arguments: Record<string, unknown>; ok: boolean; row_count: number; error: string | null }[];
     usage: { tool_calls: number; rows_returned: number; total_tokens: number; elapsed_seconds: number };
   } | null;

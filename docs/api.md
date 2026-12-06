@@ -22,7 +22,7 @@ sensitive: keep the token on and put TLS in front if you ever expose it.
 
 | Method | Path | Returns |
 | --- | --- | --- |
-| GET | `/api/health` | Model, fallback models, database path and whether it exists, context summary, autonomy level |
+| GET | `/api/health` | Model, fallback models, database path and whether it exists, context summary, configured SIEM kind (never its URL or credentials), autonomy level |
 | GET | `/api/cases` | Triaged alerts from `cases/`: verdict, confidence, escalation, newest first |
 | GET | `/api/cases/{alert_id}` | One case: verdict, alert, report Markdown, telemetry snapshot manifest |
 | GET | `/api/scenarios` | Ground-truth scenarios: id, title, split, provenance, seed alert, window |
@@ -92,6 +92,7 @@ Every event has `seq`, `run_id`, `type`, `timestamp_utc` and `data`.
 | `llm_call` | model_name (the model that actually answered), total_tokens, finish_reason |
 | `reasoning` | step, text (the model's short summary of its current reasoning) |
 | `tool_call` | step, query_id, tool_name, arguments, ok, row_count, truncated, error, source_record_ids |
+| `evidence` | records added to the evidence ledger: source_record_id, source_table, timestamp_utc, entities (`type:value`), observed_fact; labels (display names, such as a process GUID's image name) |
 | `hypotheses` | hypotheses: id, statement, status, scores, evidence_for, evidence_against |
 | `resolution_check` | status (`open`/`resolved`/`conflict`), leading hypothesis, reason |
 | `final_turn` | reason the tool budget ran out |

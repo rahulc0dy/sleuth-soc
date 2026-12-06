@@ -187,8 +187,10 @@ class EvidenceGroundedAgent(BaseAgent):
         self.last_report = None
         if self.use_ledger:
             for prefetched in self._prefetched:
+                before = len(state.evidence)
                 ledger.ingest_tool_result(prefetched)
                 graph.ingest_rows(prefetched.rows, query_id=prefetched.query_id)
+                self._emit_evidence(state, before)
 
         tool_catalog = _format_tool_catalog(self.registry.specs())
         messages: list[Message] = [
@@ -407,6 +409,27 @@ class EvidenceGroundedAgent(BaseAgent):
             details.append("Concluded on the final turn after the tool budget was spent.")
         state.stop_detail = " ".join(details) or None
 
+    def _emit_evidence(self, state: InvestigationState, start: int) -> None:
+        """Announce ledger records added since ``start`` (for the live entity graph)."""
+        new = state.evidence[start:]
+        if not new:
+            return
+        self._emit(
+            "evidence",
+            records=[
+                {
+                    "source_record_id": e.source_record_id,
+                    "source_table": e.source_table,
+                    "timestamp_utc": e.timestamp_utc.isoformat().replace("+00:00", "Z"),
+                    "entities": list(e.entities),
+                    "observed_fact": e.observed_fact[:300],
+                }
+                for e in new[:200]
+            ],
+            # Display names, e.g. a process GUID's image name.
+            labels={f"{x.entity_type}:{x.entity_id}": x.label for x in state.entities if x.label},
+        )
+
     def _emit_hypotheses(self, state: InvestigationState) -> None:
         self._emit(
             "hypotheses",
@@ -612,8 +635,10 @@ class EvidenceGroundedAgent(BaseAgent):
         self._emit_tool_call(rec, result.rows)
 
         if result.ok and self.use_ledger:
+            before = len(state.evidence)
             ledger.ingest_tool_result(result)
             graph.ingest_rows(result.rows, query_id=result.query_id)
+            self._emit_evidence(state, before)
 
         messages.append(
             Message(
