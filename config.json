@@ -17,6 +17,8 @@
   "max_window_hours": 168,
   "query_timeout_s": 5.0,
   "runs_dir": "runs",
+  "cases_dir": "cases",
+  "context_dir": "data/context",
   "app_name": "SleuthSOC",
   "app_url": "https://github.com/rahulc0dy/sleuth-soc"
 }

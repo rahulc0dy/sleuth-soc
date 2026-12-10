@@ -14,11 +14,14 @@ It is built to save analysts time, not to replace them. The agent recommends
 a verdict, or says "escalate" or "insufficient evidence". A human makes the
 decision and takes any action.
 
+For a full walkthrough of the design, the checks and the limits, with
+diagrams, read [How SleuthSOC works (PDF)](docs/SleuthSOC%20How%20It%20Works.pdf).
+
 ---
 
 ## Project status
 
-Be clear about what exists and what has been measured:
+What works today, and what has actually been tested or measured:
 
 | Area | Status |
 | --- | --- |
@@ -32,8 +35,8 @@ Be clear about what exists and what has been measured:
 | SIEM connection (Wazuh default, Elastic profile), per-case snapshots, poller | Working against a seeded OpenSearch demo; **not yet run against a real Wazuh deployment** |
 | Alert-level evaluation, ablations, frozen test protocol, prompt-injection tests | Working; exercised only on the synthetic toy set with a fake model |
 | Shadow-mode agreement and analyst-study tooling | Working; tested. **No study has been run** |
-| Web UI, MCP server | Working; web UI checked by hand against the API, MCP server tested |
-| Docker image and Compose demo | Written; **the image has not been built yet**. CI builds it and smoke-tests the API on the first push |
+| Web UI, MCP server | Working; API tested end to end, web UI type-checked and built in CI and checked by hand, MCP server tested |
+| Docker image and Compose demo | Image built and its API smoke-tested in CI on every push; the full Compose demo (local model + OpenSearch) is not run in CI |
 | **Results on real data** | **None yet.** The bundled scenarios are hand-written and synthetic |
 
 Phases D-G of the roadmap (context and triage, evaluation v2, validation
@@ -98,7 +101,9 @@ rule closed last time? `data/context/` holds that context as plain files
 `cases.jsonl`, `threat_intel.csv`). Before the agent's first step, code looks
 up the alert's rule, host, user and source IP and puts the results in the
 prompt. Each context record has an ID (`ctx:asset:W05`) that can be cited
-like a log record, and points back to its file and line.
+like a log record, and points back to its file and line. The directory is set
+by `context_dir` in `config.json` (`data/context` by default); pass
+`--no-context` to the CLI to turn it off.
 
 Context is filtered **as of the alert time**. Past cases closed later, and
 indicators first seen later, are hidden. Otherwise an evaluation would leak
@@ -283,8 +288,10 @@ make mcp        # the read-only tools as an MCP server (stdio)
 
 The web UI shows the case queue, the alert list with an **Investigate**
 button, a live view of a running investigation (tool calls, hypotheses,
-resolution check), and past runs. Every cited record ID opens the raw row
-behind it. The API starts investigations in the background, streams
+resolution check), and past runs. Each run and case page draws the entity
+graph and an evidence timeline built from the cited records, and every cited
+record ID opens the raw row behind it in a side panel. It has a light and a
+dark theme. The API starts investigations in the background, streams
 progress, and verifies a run's audit chain. Set `SLEUTHSOC_API_TOKEN` to
 require a bearer token. See [`docs/api.md`](docs/api.md),
 [`web/README.md`](web/README.md) and [`docs/deploy.md`](docs/deploy.md).
@@ -372,7 +379,7 @@ src/sleuthsoc/
 lab/            attack lab guide, PowerShell scripts, datasheet template
 rules/sigma/    starter detection rules
 data/           curated synthetic scenarios, ground truth, splits, synthetic context
-docs/           API, SIEM, evaluation, analyst study, deployment
+docs/           API, SIEM, evaluation, analyst study, deployment, How It Works (PDF)
 web/            React + Vite UI (Bun)
 ```
 
@@ -384,9 +391,10 @@ make lint       # ruff
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, tests, a database rebuild and the
-evaluation smoke test on Python 3.10 and 3.13, and type-checks and builds the
-web UI with Bun, for every push to `main` and every pull request. A separate,
-manually started workflow (`eval-real-model.yml`) runs the toy evaluation
+evaluation smoke test on Python 3.10 and 3.13. It also type-checks and builds
+the web UI with Bun, and builds the Docker image and smoke-tests its API. It
+runs for every push to `main` and every pull request. A separate, manually
+started workflow (`eval-real-model.yml`) runs the toy evaluation
 against a real model.
 
 ## Limitations
@@ -401,6 +409,9 @@ against a real model.
 - The SIEM connection has been tested against a seeded OpenSearch node, not
   a production Wazuh or Elastic deployment.
 - Wazuh alerts from the lab are not yet labelled automatically.
+- The API keeps jobs in memory and runs one investigation at a time; a
+  restart loses running jobs (finished runs are on disk). It has a single
+  shared bearer token, no per-user accounts.
 
 ## Roadmap
 

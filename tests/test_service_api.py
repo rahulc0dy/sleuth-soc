@@ -193,6 +193,8 @@ def _call(base, path, *, method="GET", body=None, token="secret-token"):
     try:
         with urllib.request.urlopen(req, data=data, timeout=15) as resp:
             raw = resp.read().decode()
+            if path.startswith("/api/") and resp.headers.get_content_type() == "application/json":
+                assert resp.headers.get("Cache-Control") == "no-store"
             return resp.status, raw
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode()

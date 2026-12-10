@@ -37,19 +37,23 @@ DEFAULT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 _MAX_WAIT_S = 25.0
 
 
+# Responses can carry raw telemetry and verdicts: keep them out of browser and proxy caches.
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
 def _json(data: Any, status_code: int = 200) -> JSONResponse:
     if hasattr(data, "model_dump"):
         data = data.model_dump(mode="json")
     elif isinstance(data, list):
         data = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in data]
-    return JSONResponse(data, status_code=status_code)
+    return JSONResponse(data, status_code=status_code, headers=_NO_STORE)
 
 
 def _error(status_code: int, message: str, detail: Any = None) -> JSONResponse:
     body: dict[str, Any] = {"error": message}
     if detail is not None:
         body["detail"] = detail
-    return JSONResponse(body, status_code=status_code)
+    return JSONResponse(body, status_code=status_code, headers=_NO_STORE)
 
 
 def create_app(service: InvestigationService, *, api_token: str | None = None,
@@ -209,7 +213,7 @@ def create_app(service: InvestigationService, *, api_token: str | None = None,
                 supplied = headers.get(b"authorization", b"").decode()
                 expected = f"Bearer {api_token}"
                 if not hmac.compare_digest(supplied, expected):
-                    await JSONResponse({"error": "Missing or invalid API token"}, status_code=401)(scope, receive, send)
+                    await JSONResponse({"error": "Missing or invalid API token"}, status_code=401, headers=_NO_STORE)(scope, receive, send)
                     return
             await self.app(scope, receive, send)
 
