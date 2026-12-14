@@ -16,7 +16,7 @@ from sleuthsoc.ingest.pipeline import (
     load_ground_truth,
 )
 from sleuthsoc.llm.client import create_llm_client
-from sleuthsoc.report.verdict import render_verdict_markdown
+from sleuthsoc.report.verdict import not_investigated, render_verdict_markdown
 from sleuthsoc.triage import request_for_alert, run_investigation
 
 
@@ -132,15 +132,21 @@ def main(argv: list[str] | None = None) -> None:
             time_window=time_window,
             scenario_id=args.scenario or inv_id,
         )
-    outcome = run_investigation(
-        cfg,
-        request,
-        db_path=db_path,
-        llm=create_llm_client(cfg),
-        agent=args.agent,
-        context=context,
-        alert_entities=alert.entity_keys() if alert is not None else (),
-    )
+    try:
+        outcome = run_investigation(
+            cfg,
+            request,
+            db_path=db_path,
+            llm=create_llm_client(cfg),
+            agent=args.agent,
+            context=context,
+            alert_entities=alert.entity_keys() if alert is not None else (),
+        )
+    except Exception as exc:  # fail closed, as triage does: a human gets the alert untouched
+        logging.getLogger("sleuthsoc").exception("Investigation %s failed", request.investigation_id)
+        verdict = not_investigated(alert_id=request.investigation_id, error=f"{type(exc).__name__}: {exc}")
+        print(render_verdict_markdown(verdict))
+        raise SystemExit(1) from None
     state = outcome.state
 
     print(render_verdict_markdown(outcome.verdict))

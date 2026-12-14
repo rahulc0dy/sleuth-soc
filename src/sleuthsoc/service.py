@@ -346,6 +346,8 @@ class InvestigationService:
                     "agent_name": meta.get("agent_name"),
                     "scenario_id": meta.get("scenario_id"),
                     "model_name": meta.get("model_name"),
+                    # Models that actually answered (fallbacks included); model_name is the configured one.
+                    "models_used": (verdict.get("cost") or {}).get("models_used") or [],
                     "stop_reason": final.get("stop_reason"),
                     "disposition": verdict.get("disposition"),
                     "confidence": verdict.get("confidence"),

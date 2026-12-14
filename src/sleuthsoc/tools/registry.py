@@ -14,6 +14,7 @@ from sleuthsoc.llm.models import ToolSpec
 if TYPE_CHECKING:
     from sleuthsoc.context.tools import ContextToolbox
 from sleuthsoc.tools.audit import AuditEntry, AuditLogger
+from sleuthsoc.tools.enrich import enrich_row
 from sleuthsoc.tools.redact import redact_row
 from sleuthsoc.tools.schemas import (
     FindRelatedEntitiesArgs,
@@ -145,6 +146,8 @@ class ToolRegistry:
             )
 
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        # Derive fields in code before redaction, so secrets inside decoded scripts are redacted too.
+        rows = [enrich_row(r) for r in rows]
         if self.redact_secrets:
             rows = [redact_row(r) for r in rows]
         returned_ids = [

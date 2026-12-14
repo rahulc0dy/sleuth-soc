@@ -19,8 +19,13 @@ For each alert:
 2. **Snapshot.** `SiemEventFetcher` fetches the raw events for the alert's
    hosts, users and IPs in its investigation window (30 minutes before to 60
    minutes after), paging with `search_after`, up to `max_events_per_case`.
-   They are stored unchanged in `cases/<alert_id>/raw/` and loaded into
-   `cases/<alert_id>/telemetry.db`.
+   A second, smaller round then fetches events for the new hosts, users and
+   IPs the first round revealed (the `second_hop_entities` most frequent ones,
+   skipping SYSTEM, service and machine accounts and loopback addresses), up
+   to `second_hop_max_events`. This makes one hop of lateral movement
+   visible; set `second_hop_entities` to 0 to turn it off. Both rounds are
+   stored unchanged in `cases/<alert_id>/raw/` and loaded into
+   `cases/<alert_id>/telemetry.db`; `manifest.json` records both queries.
 3. **Investigate.** The agent queries only that snapshot.
 4. **Record.** The verdict, report and snapshot manifest go to
    `cases/<alert_id>/`. If the snapshot hit the cap, the verdict records a gap
@@ -87,7 +92,9 @@ In `config.json`:
   "password_env": "SIEM_PASSWORD",
   "ca_cert": "/etc/sleuthsoc/wazuh-root-ca.pem",
   "min_rule_level": 7,
-  "max_events_per_case": 20000
+  "max_events_per_case": 20000,
+  "second_hop_entities": 10,
+  "second_hop_max_events": 5000
 }
 ```
 

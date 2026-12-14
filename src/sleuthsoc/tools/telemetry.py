@@ -55,7 +55,11 @@ _TABLE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "environment_id",
         ],
         "indexed": ["host_id", "user_id", "timestamp_utc", "process_guid", "parent_process_guid"],
-        "description": "Endpoint process creation events with parent-child GUID links.",
+        "description": (
+            "Endpoint process creation events with parent-child GUID links. Rows whose "
+            "command line carries an encoded PowerShell command also get `decoded_command`, "
+            "decoded by code."
+        ),
     },
     "network_events": {
         "columns": [

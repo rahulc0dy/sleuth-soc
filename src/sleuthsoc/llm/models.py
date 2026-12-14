@@ -87,6 +87,9 @@ class LLMCallLog(BaseModel):
     model_name: str
     requested_model: str | None = None
     fallback_used: bool = False
+    # Why each earlier model in the chain was skipped or failed for this call, e.g.
+    # "google/gemma:free: HTTP 429 (rate-limited upstream)". Empty when the first model answered.
+    fallback_reasons: list[str] = Field(default_factory=list)
     temperature: float
     prompt_version: str
     latency_ms: float = Field(ge=0.0)

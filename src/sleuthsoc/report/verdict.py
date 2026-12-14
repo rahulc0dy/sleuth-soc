@@ -8,8 +8,13 @@ The model proposes a disposition and a confidence. Code then checks them:
   verified malicious claim is a contradiction: ``undetermined``, escalated.
 * ``high`` confidence needs the deterministic resolution check to have passed
   and no failed claims. Otherwise confidence is capped at ``medium``.
+* A benign disposition is escalated when none of its claims verified, or when more
+  than ``max_failed_claim_share`` of them failed: a recommendation to close must
+  rest mostly on checked facts.
 * Any stop other than ``resolved`` (escalate, insufficient evidence, budget,
   error) escalates to a human.
+* A ``true_positive`` always escalates: an attack needs a person to respond.
+  Its confidence is not capped for that reason alone.
 * If the run failed, the verdict is ``not_investigated`` and goes to a human.
   SleuthSOC never closes an alert on its own (autonomy level L1).
 
@@ -35,6 +40,8 @@ VerdictStatus = Literal["investigated", "not_investigated"]
 
 DISPOSITIONS: tuple[str, ...] = ("true_positive", "benign_true_positive", "false_positive", "undetermined")
 BENIGN_DISPOSITIONS = {"benign_true_positive", "false_positive"}
+# A benign verdict with a larger share of failed claims goes to a human (see build_verdict).
+DEFAULT_MAX_FAILED_CLAIM_SHARE = 0.5
 _CONF_RANK = {"low": 0, "medium": 1, "high": 2}
 
 
@@ -78,6 +85,9 @@ class Verdict(BaseModel):
     model_confidence: str | None = None
     stop_reason: str | None = None
     resolution_status: str | None = None
+    # False when no claim was checked against records (baselines, verifier ablation): the
+    # disposition is then the model's own word, and comparisons should say so.
+    claims_checked: bool = False
     claims_total: int = 0
     claims_verified: int = 0
     claims_unsupported: int = 0
@@ -157,6 +167,7 @@ def build_verdict(
     llm_logs: Iterable[LLMCallLog] = (),
     pricing: Mapping[str, ModelPrice] | None = None,
     alert_entities: Iterable[str] = (),
+    max_failed_claim_share: float = DEFAULT_MAX_FAILED_CLAIM_SHARE,
 ) -> Verdict:
     """Combine the model's proposal with code checks into a Verdict."""
     checks: list[str] = []
@@ -177,6 +188,9 @@ def build_verdict(
     if state.stop_reason != "resolved":
         checks.append(f"Stopped with '{state.stop_reason}': a human decides.")
 
+    claims_checked = report is not None and report.verification.verifier_ran
+    if not claims_checked:
+        checks.append("No claims were checked against records: this disposition is the model's own word.")
     if report is not None:
         if disposition == "true_positive" and not malicious_verified:
             checks.append("Model said true_positive, but no verified claim is classified malicious.")
@@ -185,6 +199,17 @@ def build_verdict(
             ids = ", ".join(c.claim_id for c in malicious_verified)
             checks.append(f"Model said {disposition}, but verified claims {ids} are classified malicious.")
             disposition, escalate = "undetermined", True
+        elif disposition in BENIGN_DISPOSITIONS:
+            total = len(verified) + len(failed)
+            if not verified:
+                checks.append(f"Model said {disposition}, but none of its claims verified.")
+                escalate = True
+            elif len(failed) / total > max_failed_claim_share:
+                checks.append(
+                    f"Model said {disposition}, but {len(failed)} of {total} claims failed "
+                    f"verification (more than {max_failed_claim_share:.0%})."
+                )
+                escalate = True
     if disposition == "undetermined":
         escalate = True
 
@@ -197,6 +222,11 @@ def build_verdict(
         confidence = "medium"
     if disposition == "undetermined":
         confidence = "low"
+    # A malicious verdict always goes to a human: someone has to respond, and SleuthSOC
+    # never acts. Applied after the cap above, which is about doubt, not about severity.
+    if disposition == "true_positive" and not escalate:
+        checks.append("Malicious verdict: escalated so an analyst can respond.")
+        escalate = True
 
     # Scope: entities in records that verified malicious claims cite; else the alert's own entities.
     ev_by_id = {ev.source_record_id: ev for ev in state.evidence}
@@ -241,6 +271,7 @@ def build_verdict(
         model_confidence=model_conf,
         stop_reason=state.stop_reason,
         resolution_status=state.resolution_status,
+        claims_checked=claims_checked,
         claims_total=verification.total_claims if verification else 0,
         claims_verified=verification.verified_claims if verification else 0,
         claims_unsupported=verification.unsupported_claims if verification else 0,

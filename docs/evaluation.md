@@ -102,6 +102,28 @@ uv run sleuthsoc-eval report eval/results/dev-1
 `--max-alerts` keeps every malicious alert and adds a seeded sample of the
 rest, so cost stays bounded without dropping the alerts that matter most.
 
+### Tuning weights and thresholds
+
+The hand-set numbers live in the config's `tuning` block: utility weights,
+the reliability of organisation context, the dominance ratio (how much one
+side's evidence must outweigh the other's, for a hypothesis and for rival
+hypotheses in the resolution check) and the share of failed claims that
+escalates a benign verdict. To try other values on dev, put a `tuning` block
+in a file and pass it:
+
+```bash
+echo '{"dominance_ratio": 3.0, "utility_weights": {"w3_hypothesis_disc": 0.5}}' > tuning-a.json
+uv run sleuthsoc-eval run --dataset data/lab/<dev-campaign>/build --split dev \
+    --variants full --trials 3 --tuning tuning-a.json --out eval/results/dev-tuning-a
+```
+
+The manifest records the values used. Freeze them in `config.json` before the
+test split.
+
+Variants without the claim verifier (`no_verifier`, `react`, `plan_execute`)
+face fewer code checks: their verdicts are mostly the model's own word.
+`report.md` says so under the headline table.
+
 Each run writes `manifest.json` (what was run, on what code), `results.jsonl`
 (one line per alert and trial), `metrics.json`, `report.md` and `runs/`.
 

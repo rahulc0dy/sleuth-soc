@@ -61,7 +61,14 @@ def _source(args: argparse.Namespace, cfg: Config) -> tuple[AlertSource, SiemEve
         index=cfg.siem.alert_index,
         min_level=args.min_level if args.min_level is not None else cfg.siem.min_rule_level,
     )
-    fetcher = SiemEventFetcher(client, profile, index=cfg.siem.event_index, max_events=cfg.siem.max_events_per_case)
+    fetcher = SiemEventFetcher(
+        client,
+        profile,
+        index=cfg.siem.event_index,
+        max_events=cfg.siem.max_events_per_case,
+        second_hop_entities=cfg.siem.second_hop_entities,
+        second_hop_max_events=cfg.siem.second_hop_max_events,
+    )
     return source, fetcher
 
 

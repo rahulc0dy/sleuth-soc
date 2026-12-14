@@ -4,7 +4,7 @@ Every agent shares the same base security policy so baseline comparisons
 reflect agent architecture rather than prompt advantages.
 """
 
-PROMPT_VERSION = "v1.2.0"
+PROMPT_VERSION = "v1.3.0"
 
 SECURITY_POLICY_PROMPT = """You are SleuthSOC, a defensive cyber threat investigation agent operating over an offline, read-only telemetry database.
 

@@ -48,7 +48,9 @@ export function RunsPage() {
                     {!r.complete && <span className="warn small"> incomplete</span>}
                   </td>
                   <td>{r.agent_name}</td>
-                  <td className="small mono faint">{r.model_name}</td>
+                  <td className="small mono faint" title={`configured: ${r.model_name ?? "-"}`}>
+                    {r.models_used?.length ? r.models_used.join(", ") : r.model_name}
+                  </td>
                   <td>{r.stop_reason ?? "-"}</td>
                   <td>
                     <DispositionBadge value={r.disposition} />
@@ -124,7 +126,11 @@ export function RunDetailPage({ runId }: { runId: string }) {
             <Metrics
               items={[
                 { k: "Confidence", v: v ? <span className="row gap"><ConfidenceMeter value={v.confidence} /> {v.confidence}</span> : "-" },
-                { k: "Model", v: data.meta?.model_name ?? "-", title: `prompt ${data.meta?.prompt_version ?? "?"}` },
+                {
+                  k: "Model",
+                  v: v?.cost.models_used?.length ? v.cost.models_used.join(", ") : (data.meta?.model_name ?? "-"),
+                  title: `configured: ${data.meta?.model_name ?? "?"} · prompt ${data.meta?.prompt_version ?? "?"}`,
+                },
                 { k: "Evidence", v: `${fs?.evidence?.length ?? 0} records` },
                 { k: "Tool calls", v: fs?.usage.tool_calls ?? "-" },
                 { k: "Tokens", v: fs ? fs.usage.total_tokens.toLocaleString() : "-" },
@@ -184,7 +190,12 @@ export function RunDetailPage({ runId }: { runId: string }) {
                             <td className="mono">{c.call_id}</td>
                             <td>
                               {c.model_name}
-                              {c.fallback_used && <span className="warn"> (fallback)</span>}
+                              {c.fallback_used && (
+                                <span className="warn" title={c.fallback_reasons?.join("\n") || undefined}>
+                                  {" "}
+                                  (fallback)
+                                </span>
+                              )}
                             </td>
                             <td>{c.usage?.total_tokens ?? "-"}</td>
                             <td>{c.latency_ms} ms</td>

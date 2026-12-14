@@ -128,9 +128,11 @@ def test_harness_writes_results_and_report(tmp_path):
         out_dir=tmp_path / "out", trials=2, max_alerts_per_campaign=10, n_boot=20,
     )
     full = summary["variants"]["full"]["metrics"]
-    # A model that calls everything a false positive misses every malicious alert it decides on.
-    assert full["missed_malicious_rate"] == 1.0 and full["false_alarm_rate"] == 0.0
-    assert summary["variants"]["full"]["failures"]["missed_malicious"] > 0
+    # A model that calls everything a false positive without a single verified claim is
+    # escalated every time, so it cannot miss a malicious alert.
+    assert full["escalation_rate"] == 1.0
+    assert full["missed_malicious_rate"] == 0.0 and full["false_alarm_rate"] == 0.0
+    assert summary["variants"]["full"]["failures"]["missed_malicious"] == 0
     lines = (tmp_path / "out" / "results.jsonl").read_text().splitlines()
     assert len(lines) == 10 * 2 * 2
     report = (tmp_path / "out" / "report.md").read_text()

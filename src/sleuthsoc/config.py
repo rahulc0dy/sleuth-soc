@@ -28,7 +28,46 @@ class SiemConfig(BaseModel):
     event_index: str | None = None
     timeout_s: float = Field(default=15.0, gt=0.0)
     max_events_per_case: int = Field(default=20000, ge=1, le=200000)
+    # Second snapshot round: events of up to this many new hosts/users/IPs seen in the
+    # first round (0 disables it), capped at second_hop_max_events.
+    second_hop_entities: int = Field(default=10, ge=0, le=100)
+    second_hop_max_events: int = Field(default=5000, ge=1, le=200000)
     min_rule_level: int = Field(default=7, ge=0, le=16)
+
+
+# Field names of sleuthsoc.agents.utility.UtilityWeights (kept in sync by a test).
+UTILITY_WEIGHT_NAMES = frozenset(
+    {"w1_gap_relevance", "w2_new_entity", "w3_hypothesis_disc", "w4_query_cost", "w5_redundancy"}
+)
+
+
+class TuningConfig(BaseModel):
+    """Hand-set weights and thresholds, collected here so they can be tuned and ablated.
+
+    The defaults are reasoned guesses, not fitted values. Tune them on dev campaigns
+    only (``sleuthsoc-eval run --tuning FILE``) and freeze them before the test split;
+    the eval manifest records the values used.
+    """
+
+    # Overrides for the query-utility weights; unknown names are rejected.
+    utility_weights: dict[str, float] = Field(default_factory=dict)
+    # Reliability the ledger gives organisation context (past cases, allowlist, threat intel).
+    context_reliability: float = Field(default=0.7, ge=0.0, le=1.0)
+    # How many times one side's evidence weight must exceed the other's to dominate:
+    # used for a hypothesis's own status and for supported rivals in the resolution check.
+    dominance_ratio: float = Field(default=2.0, gt=1.0)
+    # A benign verdict with a larger share of failed claims is escalated.
+    max_failed_claim_share: float = Field(default=0.5, ge=0.0, le=1.0)
+
+    @field_validator("utility_weights")
+    @classmethod
+    def _known_weights(cls, v: dict[str, float]) -> dict[str, float]:
+        unknown = sorted(set(v) - UTILITY_WEIGHT_NAMES)
+        if unknown:
+            raise ValueError(f"Unknown utility weights {unknown}; choose from {sorted(UTILITY_WEIGHT_NAMES)}.")
+        if any(w < 0 for w in v.values()):
+            raise ValueError("Utility weights must be >= 0.")
+        return v
 
 
 class Config(BaseModel):
@@ -53,6 +92,9 @@ class Config(BaseModel):
     max_total_rows: int = Field(default=2000, ge=1)
     max_tokens: int = Field(default=100000, ge=1)
     max_seconds: float = Field(default=300.0, gt=0.0)
+    # Hard wall-clock limit for one model attempt; the next fallback is tried after it.
+    # Free hosted models often need 1-2 minutes per call.
+    llm_timeout_s: float = Field(default=60.0, gt=0.0)
     max_window_hours: int = Field(default=168, ge=1)
     query_timeout_s: float = Field(default=5.0, gt=0.0)
     runs_dir: str = "runs"
@@ -67,6 +109,11 @@ class Config(BaseModel):
     pricing: dict[str, PriceConfig] = Field(default_factory=dict)
     # Per-alert dollar cap; None means no cap. Checked before each model call when prices are known.
     max_cost_usd: float | None = Field(default=None, gt=0.0)
+    # Second-opinion LLM check of claim meaning, run after the deterministic checks pass.
+    # "high_impact" judges only malicious claims and the claims behind a benign verdict
+    # (about one extra model call per such claim); "all" judges every claim.
+    llm_judge: Literal["off", "high_impact", "all"] = "off"
+    tuning: TuningConfig = Field(default_factory=TuningConfig)
     siem: SiemConfig | None = None
 
     # Optional attribution headers recommended by OpenRouter; ignored by other providers.

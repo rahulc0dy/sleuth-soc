@@ -69,6 +69,8 @@ def freeze_manifest(config: Config, *, repo_root: str | Path = ".", splits_path:
         "seed": config.seed,
         "config_sha256": _sha256_text(config.model_dump_json()),
         "prompt_sha256": prompt_fingerprint(),
+        "tuning": config.tuning.model_dump(mode="json"),
+        "llm_judge": config.llm_judge,
         "splits_sha256": hashlib.sha256(splits.read_bytes()).hexdigest() if splits.exists() else None,
         "budget": {
             "max_tool_calls": config.max_tool_calls,

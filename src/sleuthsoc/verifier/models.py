@@ -33,6 +33,9 @@ class VerificationReport(BaseModel):
     unsupported_claims: int = Field(default=0, ge=0)
     relabelled_claims: int = Field(default=0, ge=0)
     claim_provenance_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    # False when verification was switched off (the no_verifier ablation): every claim is
+    # then passed through as "verified" without being checked.
+    verifier_ran: bool = True
     unsupported_claim_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     errors: list[str] = Field(default_factory=list)
     passed: bool = True

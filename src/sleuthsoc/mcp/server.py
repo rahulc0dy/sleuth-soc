@@ -43,7 +43,7 @@ from sleuthsoc.tools.audit import AuditEntry, AuditLogger
 from sleuthsoc.tools.backend import SQLiteBackend
 from sleuthsoc.tools.redact import redact_row
 from sleuthsoc.tools.registry import build_default_registry
-from sleuthsoc.tools.schemas import ToolResult
+from sleuthsoc.tools.schemas import ToolResult, strip_hidden_fields
 from sleuthsoc.tools.telemetry import TelemetryToolbox
 from sleuthsoc.verifier.checker import ClaimVerifier
 from sleuthsoc.verifier.models import AtomicClaim
@@ -211,7 +211,7 @@ class McpServer:
             return {"content": [{"type": "text", "text": result.error or "Tool failed"}], "isError": True}
         return {
             "content": [{"type": "text", "text": result.to_llm_text()}],
-            "structuredContent": {"rows": result.rows, "truncated": result.truncated, "query_id": result.query_id},
+            "structuredContent": {"rows": strip_hidden_fields(result.rows), "truncated": result.truncated, "query_id": result.query_id},
             "isError": False,
         }
 

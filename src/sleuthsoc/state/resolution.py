@@ -6,9 +6,15 @@ every step:
 
 * Is exactly one hypothesis supported by independent evidence while every rival
   is refuted, weakened, or untested?  -> ``resolved``
-* Are two or more hypotheses supported at once?                       -> ``conflict``
+* Are two or more hypotheses supported at once, with none outweighing the
+  others by ``dominance_ratio``?                                       -> ``conflict``
   (the right outcome is to escalate to a human, not to pick one)
 * Otherwise the investigation is still open.
+
+Support is judged relative to the rivals: a hypothesis whose status is
+"supported" only because nothing contradicts it, but whose net score is less
+than 1/``dominance_ratio`` of the leader's, is *outweighed*. It does not cause a
+conflict, but it still keeps the case open until it is contradicted or refuted.
 
 "Independent evidence" means at least ``min_records`` distinct source records
 drawn from at least ``min_tables`` distinct sources, so a single noisy source
@@ -30,6 +36,9 @@ _CONTEXT_TABLE_PREFIX = "context_"
 ResolutionStatus = Literal["open", "resolved", "conflict"]
 
 _RIVAL_CLOSED_STATUSES = {"refuted", "weakened", "inconclusive"}
+
+# Same ratio the ledger uses to call one side of a hypothesis "dominant" (state/ledger.py).
+DEFAULT_DOMINANCE_RATIO = 2.0  # TuningConfig.dominance_ratio
 
 
 class ResolutionAssessment(BaseModel):
@@ -63,11 +72,17 @@ def _supporting_sources(hyp: Hypothesis, state: InvestigationState) -> tuple[set
     return records, tables
 
 
+def _net(h: Hypothesis) -> float:
+    """Net evidence weight; computed here so hand-built states need not set ``net_score``."""
+    return h.support_score - h.contradict_score
+
+
 def assess_resolution(
     state: InvestigationState,
     *,
     min_records: int = 2,
     min_tables: int = 2,
+    dominance_ratio: float = DEFAULT_DOMINANCE_RATIO,
 ) -> ResolutionAssessment:
     """Assess whether the current ledger supports concluding the investigation."""
     if not state.hypotheses:
@@ -76,22 +91,26 @@ def assess_resolution(
     supported = [h for h in state.hypotheses if h.status == "supported"]
     supported_ids = [h.hypothesis_id for h in supported]
 
-    if len(supported) >= 2:
-        return ResolutionAssessment(
-            status="conflict",
-            supported_hypothesis_ids=supported_ids,
-            reason=(
-                f"Hypotheses {', '.join(supported_ids)} are all supported by evidence. "
-                "Competing explanations remain; a human should decide."
-            ),
-        )
-
     if not supported:
         return ResolutionAssessment(
             status="open", reason="No hypothesis is supported by evidence yet."
         )
 
-    leader = supported[0]
+    # The leader is the supported hypothesis with the highest net score (first on ties).
+    leader = max(supported, key=_net)
+    contenders = [
+        h for h in supported if _net(h) * dominance_ratio > _net(leader)
+    ]
+    if len(contenders) >= 2:
+        ids = [h.hypothesis_id for h in contenders]
+        return ResolutionAssessment(
+            status="conflict",
+            supported_hypothesis_ids=ids,
+            reason=(
+                f"Hypotheses {', '.join(ids)} are all supported by evidence of comparable "
+                "weight. Competing explanations remain; a human should decide."
+            ),
+        )
     records, tables = _supporting_sources(leader, state)
     if leader.contradict_score > 0:
         return ResolutionAssessment(
@@ -128,20 +147,31 @@ def assess_resolution(
         )
 
     open_rivals = [
-        h.hypothesis_id
+        h
         for h in state.hypotheses
         if h.hypothesis_id != leader.hypothesis_id
         and h.status not in _RIVAL_CLOSED_STATUSES
         and h.support_score > 0
     ]
     if open_rivals:
+        outweighed = [h for h in open_rivals if h.status == "supported"]
+        reason = (
+            f"Rival hypotheses {', '.join(h.hypothesis_id for h in open_rivals)} "
+            "still have supporting evidence."
+        )
+        if outweighed:
+            weights = ", ".join(f"{h.hypothesis_id} {_net(h):.2f}" for h in outweighed)
+            reason += (
+                f" {leader.hypothesis_id} ({_net(leader):.2f}) outweighs {weights}; record "
+                "contradicting evidence for them or run a query that tests them."
+            )
         return ResolutionAssessment(
             status="open",
             leading_hypothesis_id=leader.hypothesis_id,
             supported_hypothesis_ids=supported_ids,
             supporting_record_count=len(records),
             supporting_table_count=len(tables),
-            reason=f"Rival hypotheses {', '.join(open_rivals)} still have supporting evidence.",
+            reason=reason,
         )
 
     return ResolutionAssessment(

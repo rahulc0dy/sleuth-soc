@@ -74,6 +74,7 @@ export function VerdictCard({ v }: { v: Verdict }) {
         <dd>
           {v.claims_verified}/{v.claims_total} verified
           {v.claims_unsupported > 0 && <span className="warn"> · {v.claims_unsupported} unsupported</span>}
+          {v.claims_checked === false && <span className="warn"> · not checked against records</span>}
         </dd>
         <dt>Stop</dt>
         <dd>

@@ -30,6 +30,8 @@ export interface Verdict {
   model_disposition: string | null;
   stop_reason: string | null;
   resolution_status: string | null;
+  /** False when no claim was checked against records (baselines, verifier off). */
+  claims_checked?: boolean;
   claims_total: number;
   claims_verified: number;
   claims_unsupported: number;
@@ -130,6 +132,8 @@ export interface AgentEvent {
 }
 
 export interface RunSummary {
+  /** Models that actually answered; model_name is the configured primary. */
+  models_used?: string[];
   run_id: string;
   saved_at_utc: string | null;
   agent_name: string | null;
@@ -168,7 +172,7 @@ export interface RunDetail {
   } | null;
   verdict: Verdict | null;
   report_markdown: string | null;
-  llm_calls: { call_id: string; model_name: string; latency_ms: number; usage: { total_tokens: number }; fallback_used?: boolean }[];
+  llm_calls: { call_id: string; model_name: string; latency_ms: number; usage: { total_tokens: number }; fallback_used?: boolean; fallback_reasons?: string[] }[];
 }
 
 export interface RecordLookup {
