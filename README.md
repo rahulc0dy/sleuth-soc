@@ -15,7 +15,14 @@ a verdict, or says "escalate" or "insufficient evidence". A human makes the
 decision and takes any action.
 
 For a full walkthrough of the design, the checks and the limits, with
-diagrams, read [How SleuthSOC works (PDF)](docs/SleuthSOC%20How%20It%20Works.pdf).
+diagrams and real examples, read
+[SleuthSOC, explained from zero (PDF)](docs/SleuthSOC%20Beginner%20Guide.pdf).
+
+![A case in the SleuthSOC web UI: the verdict, the checks the code applied, the entity graph and the analyst's next steps](docs/images/ui-case-malicious.png)
+
+<sub>An encoded-PowerShell alert from the bundled synthetic data, investigated by a
+free hosted model. Code capped the confidence at medium because one claim failed
+verification, and escalated the case because the verdict is a true positive.</sub>
 
 ---
 
@@ -295,6 +302,25 @@ dark theme. The API starts investigations in the background, streams
 progress, and verifies a run's audit chain. Set `SLEUTHSOC_API_TOKEN` to
 require a bearer token. See [`docs/api.md`](docs/api.md),
 [`web/README.md`](web/README.md) and [`docs/deploy.md`](docs/deploy.md).
+
+### Screenshots
+
+The screenshots below show real runs of the bundled synthetic alerts, made with
+the free models in `config.json`.
+
+| | |
+|---|---|
+| ![Triage overview: alert and case counts, alerts over time, verdict mix, recent runs and connector status](docs/images/ui-overview.png) | ![Alert queue sorted by severity, each alert with an Investigate button](docs/images/ui-alerts.png) |
+| **Overview.** The case queue, alert volume, verdict mix and the state of each connector. | **Alerts.** Pick an alert and an agent, then press **Investigate**. |
+| ![A live investigation: the active tool, the entity graph growing as evidence arrives, the investigation log, the competing hypotheses and the resolution check](docs/images/ui-live.png) | ![A cited record opened in a side panel, with its fields and raw payload](docs/images/ui-record-panel.png) |
+| **Live investigation.** Tool calls, evidence, competing hypotheses and the resolution check, updated as the agent works. | **Checking a citation.** Every record ID opens the stored row and its raw log line. |
+
+<details>
+<summary>Dark theme</summary>
+
+![The triage overview in the dark theme](docs/images/ui-overview-dark.png)
+
+</details>
 
 ---
 
