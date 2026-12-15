@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from sleuthsoc.agents.base import (
@@ -25,8 +26,13 @@ from sleuthsoc.report.renderer import (
     render_markdown_report,
 )
 from sleuthsoc.state.graph import InvestigationGraph
-from sleuthsoc.state.ledger import EvidenceLedger
+from sleuthsoc.state.ledger import (
+    DEFAULT_CONTEXT_RELIABILITY,
+    DEFAULT_DOMINANCE_RATIO,
+    EvidenceLedger,
+)
 from sleuthsoc.state.models import (
+    HYPOTHESIS_KINDS,
     Budget,
     BudgetEnforcer,
     InvestigationState,
@@ -40,8 +46,9 @@ from sleuthsoc.verifier.models import AtomicClaim, VerificationReport
 _CANONICAL_PROTOCOL_INSTRUCTIONS = """You are running the Evidence-Grounded Investigation Loop.
 Respond ONLY with a single valid JSON object (no markdown outside JSON, no native tool calls).
 
-On Step 0, initialize at least two competing hypotheses (e.g. H1 benign explanation, H2 malicious activity)
-and initial unresolved_questions, and propose 2-4 candidate queries in `candidates` so the deterministic
+On Step 0, initialize at least two competing hypotheses (e.g. H1 benign explanation, H2 malicious activity),
+each with a `kind`: "benign" (authorised or expected activity), "malicious" (attack or unauthorised
+activity) or "other" (misconfiguration, faulty rule, test). Also give initial unresolved_questions, and propose 2-4 candidate queries in `candidates` so the deterministic
 utility scorer can choose the highest-information-gain query.
 
 Two valid JSON actions:
@@ -50,14 +57,14 @@ Two valid JSON actions:
 {
   "action": "propose_queries",
   "reasoning": "short summary of current gap",
-  "hypotheses": [{"hypothesis_id": "H1", "statement": "..."}],
+  "hypotheses": [{"hypothesis_id": "H1", "kind": "benign" | "malicious" | "other", "statement": "..."}],
   "hypothesis_updates": [
     {
       "source_record_id": "a-012",
       "hypothesis_id": "H1",
       "stance": "supports" | "contradicts",
-      "reliability": 1.0,
       "relevance": 1.0,
+      "reliability": 0.5,
       "note": "..."
     }
   ],
@@ -81,7 +88,7 @@ Two valid JSON actions:
   "disposition": "true_positive" | "benign_true_positive" | "false_positive" | "undetermined",
   "confidence": "high" | "medium" | "low",
   "reasoning": "final summary",
-  "hypotheses": [{"hypothesis_id": "H1", "statement": "..."}],
+  "hypotheses": [{"hypothesis_id": "H1", "kind": "benign" | "malicious" | "other", "statement": "..."}],
   "hypothesis_updates": [...],
   "confirmed_claims": [
     {
@@ -123,7 +130,13 @@ IMPORTANT:
   specific unanswered question could still change the verdict.
 - Only classify claims as "malicious" when telemetry genuinely indicates malicious activity.
 - If the incident is benign maintenance/expected behaviour, classify claims as "benign_context" and leave `attack_mappings` empty or mark them "benign_context".
-- Every claim MUST be atomic and every attribute in `attributes` must match the cited telemetry fields."""
+- `reliability` is optional: omit it to use the code's estimate. You may only lower it (e.g. a spoofable
+  source); a value above the code's estimate is ignored.
+- When a record counts against a hypothesis, record a `"contradicts"` update for it. Saying so only in
+  `reasoning` does not change the ledger, and an uncontradicted hypothesis keeps its support.
+- Every claim MUST be atomic and every attribute in `attributes` must match the cited telemetry fields.
+  Copy attribute values exactly as they appear in the record (do not add escaping), give one object per
+  claim, and cite every record the claim depends on."""
 
 
 def _format_tool_catalog(specs: list[ToolSpec]) -> str:
@@ -158,6 +171,9 @@ class EvidenceGroundedAgent(BaseAgent):
         use_competing_hypotheses: bool = True,
         use_verifier: bool = True,
         use_llm_judge_in_verifier: bool = False,
+        llm_judge: str = "off",
+        dominance_ratio: float = DEFAULT_DOMINANCE_RATIO,
+        context_reliability: float = DEFAULT_CONTEXT_RELIABILITY,
         event_sink: EventSink | None = None,
     ) -> None:
         super().__init__(
@@ -174,14 +190,24 @@ class EvidenceGroundedAgent(BaseAgent):
         self.use_utility_scoring = use_utility_scoring
         self.use_competing_hypotheses = use_competing_hypotheses
         self.use_verifier = use_verifier
-        self.use_llm_judge_in_verifier = use_llm_judge_in_verifier
+        self.dominance_ratio = dominance_ratio
+        self.context_reliability = context_reliability
+        # "off" | "high_impact" | "all"; the older boolean flag means "all".
+        if llm_judge not in ("off", "high_impact", "all"):
+            raise ValueError(f"llm_judge must be 'off', 'high_impact' or 'all', not {llm_judge!r}")
+        self.llm_judge = "all" if use_llm_judge_in_verifier else llm_judge
+        self.use_llm_judge_in_verifier = self.llm_judge != "off"
         self.last_report: InvestigationReport | None = None
         self.last_graph: InvestigationGraph | None = None
 
     def run(self, request: InvestigationRequest) -> InvestigationState:
         """Execute the canonical JSON-protocol evidence-grounded investigation loop."""
         state, enforcer, run_logger = self._init_state(request)
-        ledger = EvidenceLedger(state)
+        ledger = EvidenceLedger(
+            state,
+            dominance_ratio=self.dominance_ratio,
+            context_reliability=self.context_reliability,
+        )
         graph = InvestigationGraph(default_environment_id=request.scenario_id or "default")
         self.last_graph = graph
         self.last_report = None
@@ -349,7 +375,7 @@ class EvidenceGroundedAgent(BaseAgent):
                 )
 
             # Deterministic resolution check: nudge the model once per status change.
-            assessment = assess_resolution(state)
+            assessment = assess_resolution(state, dominance_ratio=self.dominance_ratio)
             state.resolution_status = assessment.status
             self._emit("resolution_check", step=step, **assessment.model_dump(mode="json"))
             if assessment.status != "open" and assessment.status != last_nudged_status:
@@ -391,7 +417,7 @@ class EvidenceGroundedAgent(BaseAgent):
         self, state: InvestigationState, requested: str, *, final_turn: bool
     ) -> None:
         """Map the model's requested stop reason, letting code overrule unjustified claims."""
-        assessment = assess_resolution(state)
+        assessment = assess_resolution(state, dominance_ratio=self.dominance_ratio)
         state.resolution_status = assessment.status
         details: list[str] = []
         if requested == "escalate":
@@ -510,8 +536,14 @@ class EvidenceGroundedAgent(BaseAgent):
                     continue
                 hid = str(h.get("hypothesis_id") or "").strip()
                 stmt = str(h.get("statement") or "").strip()
+                kind = _choice(h.get("kind"), HYPOTHESIS_KINDS)
                 if hid and stmt:
-                    ledger.add_hypothesis(hid, stmt, rationale=str(h.get("note") or ""))
+                    ledger.add_hypothesis(
+                        hid,
+                        stmt,
+                        rationale=str(h.get("note") or ""),
+                        kind=kind,  # type: ignore[arg-type]
+                    )
 
         if "unresolved_questions" in decision and isinstance(
             decision["unresolved_questions"], list
@@ -650,6 +682,13 @@ class EvidenceGroundedAgent(BaseAgent):
         )
         return [rec]
 
+    @staticmethod
+    def _high_impact_claim(state: InvestigationState) -> Callable[[AtomicClaim], bool]:
+        """Claims worth a second-opinion judge: malicious ones, and all claims behind a
+        benign verdict (they are what a recommendation to close rests on)."""
+        benign_verdict = state.model_disposition in ("benign_true_positive", "false_positive")
+        return lambda claim: benign_verdict or claim.classification == "malicious"
+
     def _finalize_report(
         self,
         *,
@@ -680,6 +719,7 @@ class EvidenceGroundedAgent(BaseAgent):
                 use_llm_judge=self.use_llm_judge_in_verifier,
                 llm=self.llm if self.use_llm_judge_in_verifier else None,
                 prompt_version=self.prompt_version,
+                judge_claim=self._high_impact_claim(state) if self.llm_judge == "high_impact" else None,
             )
         else:
             checked_claims = claims
@@ -691,15 +731,12 @@ class EvidenceGroundedAgent(BaseAgent):
                 claim_provenance_rate=1.0,
                 unsupported_claim_rate=0.0,
                 passed=True,
+                verifier_ran=False,
             )
 
         assessed_benign = any(
-            h.status == "supported" and "benign" in h.statement.lower()
-            for h in state.hypotheses
-        ) and not any(
-            h.status == "supported" and "benign" not in h.statement.lower()
-            for h in state.hypotheses
-        )
+            h.status == "supported" and h.is_benign for h in state.hypotheses
+        ) and not any(h.status == "supported" and h.is_malicious for h in state.hypotheses)
         if not self.use_ledger or (proposed_attack is None and assessed_benign):
             attack_mappings = []
         else:

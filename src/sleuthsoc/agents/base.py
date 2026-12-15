@@ -214,7 +214,9 @@ class BaseAgent(ABC):
             state.stop_reason = "budget_exhausted"
             return None
 
-        timeout_s = enforcer.effective_llm_timeout()
+        # The whole call, fallbacks included, must end before the investigation deadline;
+        # the client separately caps each model attempt at its own per-call timeout.
+        timeout_s = enforcer.remaining_seconds()
         if timeout_s <= 0:
             state.stop_reason = "budget_exhausted"
             return None
@@ -233,9 +235,10 @@ class BaseAgent(ABC):
                 prompt_version=self.prompt_version,
                 timeout_s=timeout_s,
             )
-        except TimeoutError:
+        except TimeoutError as exc:
             enforcer.refresh_elapsed()
             state.stop_reason = "budget_exhausted"
+            state.stop_detail = f"Model call stopped at the investigation deadline: {exc}"[:600]
             return None
 
         state.usage.total_tokens += resp.usage.total_tokens

@@ -9,10 +9,11 @@ from sleuthsoc.state.models import (
     EvidenceAssessment,
     EvidenceRecord,
     Hypothesis,
+    HypothesisKind,
     HypothesisStatus,
     InvestigationState,
 )
-from sleuthsoc.tools.schemas import ToolResult
+from sleuthsoc.tools.schemas import MODEL_HIDDEN_FIELDS, ToolResult
 
 
 def _extract_entities_from_row(row: dict[str, Any]) -> list[EntityRef]:
@@ -61,6 +62,11 @@ def summarize_telemetry_row(table: str, row: dict[str, Any]) -> str:
             f"Process {row.get('process_name')} ({row.get('process_guid')}) "
             f"started on host={row.get('host_id')} by user={row.get('user_id')} "
             f"parent={row.get('parent_process_guid')} cmd={row.get('command_line')!r}"
+            + (
+                f" decoded_command={row.get('decoded_command')!r}"
+                if row.get("decoded_command")
+                else ""
+            )
         )
     if table == "network_events":
         return (
@@ -118,7 +124,13 @@ def _parse_row_timestamp(value: Any) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def _estimate_row_reliability(table: str, row: dict[str, Any]) -> float:
+DEFAULT_CONTEXT_RELIABILITY = 0.7
+DEFAULT_DOMINANCE_RATIO = 2.0
+
+
+def _estimate_row_reliability(
+    table: str, row: dict[str, Any], *, context_reliability: float = DEFAULT_CONTEXT_RELIABILITY
+) -> float:
     """Assign conservative deterministic reliability based on field completeness."""
     if table == "auth_events" and not row.get("src_ip"):
         return 0.75
@@ -128,15 +140,23 @@ def _estimate_row_reliability(table: str, row: dict[str, Any]) -> float:
         return 0.2
     if table in ("context_cases", "context_allowlist", "context_threat_intel"):
         # Human judgements and third-party ratings, not observations of this event.
-        return 0.7
+        return context_reliability
     return 1.0
 
 
 class EvidenceLedger:
     """Manages source-linked EvidenceRecords and weighted competing Hypotheses."""
 
-    def __init__(self, state: InvestigationState) -> None:
+    def __init__(
+        self,
+        state: InvestigationState,
+        *,
+        dominance_ratio: float = DEFAULT_DOMINANCE_RATIO,
+        context_reliability: float = DEFAULT_CONTEXT_RELIABILITY,
+    ) -> None:
         self.state = state
+        self.dominance_ratio = dominance_ratio
+        self.context_reliability = context_reliability
 
     def ingest_tool_result(
         self,
@@ -165,7 +185,9 @@ class EvidenceLedger:
             raw_fields = {
                 k: v
                 for k, v in row.items()
-                if k not in ("source_record_id", "source_table", "raw_payload") and v is not None
+                if k not in ("source_record_id", "source_table", "raw_payload")
+                and k not in MODEL_HIDDEN_FIELDS
+                and v is not None
             }
             ev = EvidenceRecord(
                 evidence_id=f"ev-{len(self.state.evidence) + 1:03d}",
@@ -176,7 +198,9 @@ class EvidenceLedger:
                 entities=entity_keys,
                 observed_fact=summarize_telemetry_row(src_table, row),
                 raw_fields=raw_fields,
-                reliability=_estimate_row_reliability(src_table, row),
+                reliability=_estimate_row_reliability(
+                    src_table, row, context_reliability=self.context_reliability
+                ),
                 supports=list(supports or []),
                 contradicts=list(contradicts or []),
                 query_id=result.query_id,
@@ -191,14 +215,21 @@ class EvidenceLedger:
         statement: str,
         *,
         rationale: str = "",
+        kind: HypothesisKind | None = None,
     ) -> Hypothesis:
-        """Register a new hypothesis if its ID does not already exist."""
+        """Register a new hypothesis if its ID does not already exist.
+
+        Re-sending an existing hypothesis may set its ``kind`` if it had none yet.
+        """
         for existing in self.state.hypotheses:
             if existing.hypothesis_id == hypothesis_id:
+                if existing.kind is None and kind is not None:
+                    existing.kind = kind
                 return existing
         hyp = Hypothesis(
             hypothesis_id=hypothesis_id,
             statement=statement,
+            kind=kind,
             status="active",
             rationale=rationale,
         )
@@ -225,7 +256,14 @@ class EvidenceLedger:
         if ev is None or hyp is None:
             return False
 
-        eff_rel = ev.reliability if reliability is None else max(0.0, min(1.0, reliability))
+        # The model may lower a record's reliability (e.g. "this log source is spoofable") but
+        # never raise it above the code's estimate: a model, or an injection it fell for, must
+        # not be able to inflate weak evidence.
+        try:
+            requested = None if reliability is None else float(reliability)
+        except (TypeError, ValueError):
+            requested = None
+        eff_rel = ev.reliability if requested is None else max(0.0, min(ev.reliability, requested))
         eff_relevance = max(0.0, min(1.0, relevance))
 
         # Update record-level stance links cleanly without duplicates.
@@ -292,9 +330,9 @@ class EvidenceLedger:
             hyp.status = "supported"
         elif sup_score > 0 and con_score > 0:
             # Substantial dominance (>= 2x contradicting weight) stays supported while noting conflict.
-            if sup_score >= 2.0 * con_score:
+            if sup_score >= self.dominance_ratio * con_score:
                 hyp.status = "supported"
-            elif con_score >= 2.0 * sup_score:
+            elif con_score >= self.dominance_ratio * sup_score:
                 hyp.status = "refuted"
             else:
                 hyp.status = "weakened"

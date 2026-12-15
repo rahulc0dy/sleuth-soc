@@ -169,8 +169,7 @@ def evaluate_investigation(
     fp_escalation = False
     if is_benign:
         supported_malicious_hyp = any(
-            h.status == "supported" and "benign" not in h.statement.lower()
-            for h in state.hypotheses
+            h.status == "supported" and h.is_malicious for h in state.hypotheses
         )
         fp_escalation = (
             supported_malicious_hyp

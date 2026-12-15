@@ -22,6 +22,7 @@ from sleuthsoc.agents.base import BaseAgent, EventSink, InvestigationRequest, Pr
 from sleuthsoc.agents.evidence_agent import EvidenceGroundedAgent
 from sleuthsoc.agents.plan_execute import PlanExecuteAgent
 from sleuthsoc.agents.react import ReActAgent
+from sleuthsoc.agents.utility import UtilityWeights
 from sleuthsoc.cases.sinks import CasePayload, CaseSink
 from sleuthsoc.config import Config
 from sleuthsoc.context.store import ContextStore
@@ -85,7 +86,15 @@ def build_agent(
     elif agent == "plan_execute":
         built = PlanExecuteAgent(**kwargs)
     else:
-        built = EvidenceGroundedAgent(**kwargs, **(agent_options or {}))
+        tuning = config.tuning
+        options = {
+            "llm_judge": config.llm_judge,
+            "weights": UtilityWeights(**tuning.utility_weights),
+            "dominance_ratio": tuning.dominance_ratio,
+            "context_reliability": tuning.context_reliability,
+            **(agent_options or {}),
+        }
+        built = EvidenceGroundedAgent(**kwargs, **options)
     built.pricing = pricing_of(config)
     return built
 
@@ -187,6 +196,7 @@ def run_investigation(
         llm_logs=run_calls,
         pricing=pricing_of(config),
         alert_entities=alert_entities,
+        max_failed_claim_share=config.tuning.max_failed_claim_share,
     )
     verdict.audit_head = audit.head
     run_dir = runs / state.run_id if state.run_id else None

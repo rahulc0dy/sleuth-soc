@@ -21,7 +21,7 @@ import json
 import sys
 from pathlib import Path
 
-from sleuthsoc.config import Config, load_config, validate_live_config
+from sleuthsoc.config import Config, TuningConfig, load_config, validate_live_config
 from sleuthsoc.eval.alert_eval import AlertDataset
 from sleuthsoc.eval.frozen import FreezeError, freeze_manifest, guard_test_run
 from sleuthsoc.eval.harness import VARIANTS, load_results, render_report, run_evaluation, run_injection_eval, summarise
@@ -60,6 +60,14 @@ def _smoke_llm(_cfg: Config) -> FakeLLM:
         )
 
     return FakeLLM([respond] * 50, model_name="fake-llm-smoke")
+
+
+def _with_tuning(cfg: Config, path: str | None) -> Config:
+    """Replace the config's tuning block with the one in ``path`` (validated)."""
+    if path is None:
+        return cfg
+    tuning = TuningConfig.model_validate_json(Path(path).read_text(encoding="utf-8"))
+    return cfg.model_copy(update={"tuning": tuning})
 
 
 def _variants(spec: str):
@@ -101,6 +109,12 @@ def main(argv: list[str] | None = None) -> None:
     for p in (run, inj, smoke):
         p.add_argument("--config", default="config.json")
         p.add_argument("--splits", default="data/splits.json")
+        p.add_argument(
+            "--tuning",
+            default=None,
+            help="JSON file of weights/thresholds (TuningConfig) replacing the config's, for tuning "
+            "and ablation runs on dev. The manifest records the values used.",
+        )
 
     args = parser.parse_args(argv)
 
@@ -116,7 +130,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "smoke":
         from sleuthsoc.eval.toy import build_toy_dataset
 
-        cfg = load_config(args.config).model_copy(update={"runs_dir": str(Path(args.out) / "runs"), "max_cost_usd": None})
+        cfg = _with_tuning(load_config(args.config), args.tuning).model_copy(
+            update={"runs_dir": str(Path(args.out) / "runs"), "max_cost_usd": None}
+        )
         ds_dir = build_toy_dataset(Path(args.out) / "toy-dataset", splits_path=args.splits)
         ds = AlertDataset.load(ds_dir, provenance="synthetic")
         manifest = freeze_manifest(cfg, splits_path=args.splits)
@@ -132,7 +148,7 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(1)
         return
 
-    cfg = load_config(args.config)
+    cfg = _with_tuning(load_config(args.config), args.tuning)
     validate_live_config(cfg)
 
     if args.cmd == "inject":

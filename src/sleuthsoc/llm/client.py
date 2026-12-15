@@ -5,7 +5,10 @@ Every call logs model name, temperature, prompt version, latency, and tokens.
 """
 from __future__ import annotations
 
+import functools
 import json
+import logging
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,12 +26,17 @@ from sleuthsoc.llm.models import (
     ToolSpec,
 )
 
+logger = logging.getLogger(__name__)
+
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
 _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
 # Status codes after which trying the next configured model is reasonable: rate limits,
 # provider outages, and "model not found / no longer free" responses.
 _FALLBACK_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 MAX_RESPONSE_BYTES = 2_000_000
+# After a model fails with a fallback status (e.g. 429), try it last for this long.
+DEFAULT_MODEL_COOLDOWN_S = 300.0
+_ERROR_EXCERPT_CHARS = 200
 
 
 class LLMHTTPError(RuntimeError):
@@ -45,6 +53,42 @@ class LLMNetworkError(RuntimeError):
 
 class AllModelsFailedError(RuntimeError):
     """Every configured model (primary and fallbacks) failed for one request."""
+
+
+class LLMDeadlineExceeded(TimeoutError):
+    """One model attempt ran past its hard deadline (total wall-clock time, not inactivity)."""
+
+
+def _call_with_deadline(fn: Callable[[], dict[str, Any]], deadline_s: float) -> dict[str, Any]:
+    """Run ``fn`` in a daemon thread and give up after ``deadline_s`` seconds of wall time.
+
+    ``urlopen``'s timeout is a socket inactivity timeout: a provider that keeps the
+    connection alive while the model works can hold a call open far longer. This bounds
+    the total time. The abandoned request cannot be cancelled; its daemon thread ends on
+    its own (bounded by the socket timeout and retries) and its result is discarded.
+    """
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def runner() -> None:
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # re-raised in the caller's thread
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=runner, name="sleuthsoc-llm-call", daemon=True).start()
+    if not done.wait(timeout=max(deadline_s, 0.0)):
+        raise LLMDeadlineExceeded(f"LLM call exceeded its {deadline_s:.1f}s deadline")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _excerpt(text: str) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= _ERROR_EXCERPT_CHARS else flat[: _ERROR_EXCERPT_CHARS - 3] + "..."
 
 
 def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, base_backoff_s: float) -> float:
@@ -108,6 +152,8 @@ class OpenAICompatibleClient(LLMClient):
         transport: TransportFn | None = None,
         fallback_models: Sequence[str] | None = None,
         extra_headers: dict[str, str] | None = None,
+        model_cooldown_s: float = DEFAULT_MODEL_COOLDOWN_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not model_name or model_name == "REPLACE_ME_IN_PHASE_1":
             raise ValueError(
@@ -123,6 +169,27 @@ class OpenAICompatibleClient(LLMClient):
         self.timeout_s = timeout_s
         self._transport = transport or _default_transport
         self._logs: list[LLMCallLog] = []
+        self.model_cooldown_s = model_cooldown_s
+        self._clock = clock
+        self._cooling_until: dict[str, float] = {}
+
+    def _candidate_order(self) -> tuple[list[str], list[str]]:
+        """Configured models, with ones still cooling down after a failure moved to the end.
+
+        Returns the order and a note for each model moved back.
+        """
+        now = self._clock()
+        ready: list[str] = []
+        cooling: list[str] = []
+        notes: list[str] = []
+        for model in [self.model_name, *self.fallback_models]:
+            until = self._cooling_until.get(model, 0.0)
+            if until > now:
+                cooling.append(model)
+                notes.append(f"{model}: cooling down for {until - now:.0f}s after a recent failure")
+            else:
+                ready.append(model)
+        return ready + cooling, notes
 
     def complete(
         self,
@@ -135,8 +202,7 @@ class OpenAICompatibleClient(LLMClient):
     ) -> LLMResponse:
         """Invoke `/chat/completions` and parse text, tool calls, and token usage."""
         eff_temp = self.temperature if temperature is None else temperature
-        eff_timeout = min(self.timeout_s, timeout_s) if timeout_s is not None else self.timeout_s
-        if eff_timeout <= 0:
+        if timeout_s is not None and timeout_s <= 0:
             raise TimeoutError("Investigation deadline reached before LLM call.")
         base_payload: dict[str, Any] = {
             "messages": [m.to_openai_message() for m in messages],
@@ -154,26 +220,53 @@ class OpenAICompatibleClient(LLMClient):
             **self._extra_headers,
         }
 
-        candidates = [self.model_name, *self.fallback_models]
+        # Hard wall-clock limits: each model attempt gets at most self.timeout_s, and the
+        # whole call (all retries and fallbacks) must finish within the caller's timeout_s.
+        call_deadline = self._clock() + timeout_s if timeout_s is not None else float("inf")
+        candidates, cooling_notes = self._candidate_order()
         failures: list[str] = []
         for idx, model in enumerate(candidates):
+            attempt_limit = min(self.timeout_s, call_deadline - self._clock())
+            if attempt_limit <= 0:
+                failures.append(f"{model}: not tried, call deadline reached")
+                raise TimeoutError(
+                    f"LLM call deadline reached after: {'; '.join(failures)}"
+                )
             payload = {"model": model, **base_payload}
             t0 = time.perf_counter()
+            transport = self._transport
             try:
-                raw = self._transport(self._endpoint, headers, payload, eff_timeout)
+                raw = _call_with_deadline(
+                    functools.partial(transport, self._endpoint, headers, payload, attempt_limit),
+                    attempt_limit,
+                )
+            except LLMDeadlineExceeded:
+                failures.append(f"{model}: no answer within {attempt_limit:.1f}s")
+                self._note_failure(model, failures[-1], cool_down=True)
+                if idx < len(candidates) - 1:
+                    continue
+                if self._clock() >= call_deadline:
+                    # The caller's (investigation's) deadline ran out: a budget stop.
+                    raise TimeoutError(f"LLM call deadline reached: {'; '.join(failures)}") from None
+                # Time was left, but no model answered within its per-attempt limit.
+                raise AllModelsFailedError(f"No model answered: {'; '.join(failures)}") from None
             except LLMHTTPError as exc:
-                failures.append(f"{model}: HTTP {exc.status_code}")
-                if exc.status_code in _FALLBACK_STATUS_CODES and idx < len(candidates) - 1:
+                failures.append(f"{model}: HTTP {exc.status_code} ({_excerpt(str(exc))})")
+                fallback_ok = exc.status_code in _FALLBACK_STATUS_CODES
+                self._note_failure(model, failures[-1], cool_down=fallback_ok)
+                if fallback_ok and idx < len(candidates) - 1:
                     continue
                 if len(candidates) > 1:
                     raise AllModelsFailedError(
                         f"All configured models failed: {'; '.join(failures)}. Last error: {exc}"
                     ) from exc
                 raise
-            except LLMNetworkError:
+            except LLMNetworkError as exc:
                 # A network failure affects every model on the same endpoint; do not loop.
+                logger.warning("LLM network error calling %s: %s", model, exc)
                 raise
             latency_ms = (time.perf_counter() - t0) * 1000.0
+            self._cooling_until.pop(model, None)
 
             resp = _parse_chat_completion(raw, default_model=model)
             self._logs.append(
@@ -181,7 +274,8 @@ class OpenAICompatibleClient(LLMClient):
                     call_id=f"llm-{len(self._logs) + 1:04d}",
                     model_name=resp.model_name,
                     requested_model=model,
-                    fallback_used=idx > 0,
+                    fallback_used=model != self.model_name,
+                    fallback_reasons=[*cooling_notes, *failures] if model != self.model_name else [],
                     temperature=eff_temp,
                     prompt_version=prompt_version,
                     latency_ms=round(latency_ms, 2),
@@ -192,6 +286,12 @@ class OpenAICompatibleClient(LLMClient):
             )
             return resp
         raise AllModelsFailedError(f"No model produced a response: {'; '.join(failures)}")
+
+    def _note_failure(self, model: str, reason: str, *, cool_down: bool) -> None:
+        """Log every failed attempt as it happens, not only when all models fail."""
+        logger.warning("LLM attempt failed, %s", reason)
+        if cool_down and self.model_cooldown_s > 0:
+            self._cooling_until[model] = self._clock() + self.model_cooldown_s
 
     @property
     def call_logs(self) -> list[LLMCallLog]:
@@ -267,6 +367,7 @@ def create_llm_client(
         base_url=config.base_url,
         temperature=config.temperature,
         seed=config.seed,
+        timeout_s=config.llm_timeout_s,
         transport=transport,
         fallback_models=config.fallback_models,
         extra_headers=config.provider_headers(),

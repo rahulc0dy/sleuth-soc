@@ -163,6 +163,7 @@ def evaluate_alert(
         evidence_ids=v.evidence_ids,
         timeline_ids=v.timeline_ids,
         malicious_record_ids=dataset.malicious_record_ids(alert.alert_id),
+        claims_checked=v.claims_checked if v.status == "investigated" else None,
         claims_total=v.claims_total,
         claims_verified=v.claims_verified,
         claims_unsupported=v.claims_unsupported,
@@ -236,8 +237,15 @@ def summarise(results: Sequence[EvalResult], *, n_boot: int = 1000, seed: int = 
             "trial_spread": {m: per_trial_spread(rs, m) for m in BOOTSTRAP_METRICS},
             "bootstrap_95": cluster_bootstrap(rs, n_boot=n_boot, seed=seed),
             "failures": failure_counts(rs),
+            # Share of investigated results whose claims code checked; None if unknown.
+            "claims_checked_share": _claims_checked_share(rs),
         }
     return out
+
+
+def _claims_checked_share(results: Sequence[EvalResult]) -> float | None:
+    known = [r.claims_checked for r in results if r.claims_checked is not None]
+    return round(sum(known) / len(known), 4) if known else None
 
 
 def load_results(path: str | Path) -> list[EvalResult]:
@@ -292,6 +300,18 @@ def render_report(summary: dict[str, Any], *, manifest: dict[str, Any] | None = 
     warnings = {v["bootstrap_95"].get("warning") for v in summary["variants"].values()} - {None}
     for w in warnings:
         lines += ["", f"> {w}"]
+    unchecked = [
+        name
+        for name, v in summary["variants"].items()
+        if v.get("claims_checked_share") is not None and v["claims_checked_share"] < 1.0
+    ]
+    if unchecked:
+        lines += [
+            "",
+            f"> Verdicts of {', '.join(f'`{n}`' for n in unchecked)} were not checked against records "
+            "(no claim verifier): their dispositions are mostly the model's own word, so they face "
+            "fewer code checks than `full`. Compare with that in mind.",
+        ]
     lines += [
         "",
         "## Escalation, citations and cost",

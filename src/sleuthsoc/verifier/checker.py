@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from sleuthsoc.llm.models import LLMClient, Message
@@ -33,7 +34,19 @@ _FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "protocol": ("protocol",),
     "direction": ("direction",),
     "command_line": ("command_line",),
+    "decoded_command": ("decoded_command",),
+    "decoded": ("decoded_command",),
 }
+
+# Words ignored when a multi-word phrase is matched across a record's fields.
+_PHRASE_STOPWORDS = frozenset(
+    {"a", "an", "the", "of", "and", "or", "in", "on", "at", "for", "to", "from", "by", "with", "as", "is"}
+)
+# Separators for list-valued subjects/objects such as "whoami.exe, net.exe".
+_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\band\b)\s*", re.IGNORECASE)
+# Word boundaries inside a record value; keeps paths, hyphens, dots and IPs intact.
+_RECORD_WORD_SPLIT_RE = re.compile(r"[\s,;()\[\]{}\"'=|<>]+")
+_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
 
 _PREDICATE_EXPECTATIONS: dict[str, tuple[str, dict[str, Any]]] = {
     "authenticated_to": ("auth_events", {"event_type": "logon_success"}),
@@ -60,8 +73,13 @@ class ClaimVerifier:
         use_llm_judge: bool = False,
         llm: LLMClient | None = None,
         prompt_version: str = "v1.0.0",
+        judge_claim: Callable[[AtomicClaim], bool] | None = None,
     ) -> tuple[list[AtomicClaim], VerificationReport]:
-        """Verify each claim; unsupported or contradicted claims are relabelled as hypotheses."""
+        """Verify each claim; unsupported or contradicted claims are relabelled as hypotheses.
+
+        With ``use_llm_judge``, ``judge_claim`` picks which claims also get the LLM judge
+        (default: all of them).
+        """
         by_source_id: dict[str, EvidenceRecord] = {
             ev.source_record_id: ev for ev in state.evidence
         }
@@ -78,7 +96,7 @@ class ClaimVerifier:
                 claim,
                 by_source_id,
                 state,
-                use_llm_judge=use_llm_judge,
+                use_llm_judge=use_llm_judge and (judge_claim is None or judge_claim(claim)),
                 llm=llm,
                 prompt_version=prompt_version,
             )
@@ -186,12 +204,16 @@ class ClaimVerifier:
         corpus_tokens = _collect_record_strings(cited_evs)
 
         for role_name, val in (("subject", claim.subject), ("object", claim.object)):
-            if val is not None:
-                norm = val.strip().lower()
-                # Strip optional type prefix like "user:U17" -> "u17"
-                short = norm.split(":", 1)[-1]
-                if not any(norm in tok or short in tok for tok in corpus_tokens):
-                    return f"Claim {role_name} '{val}' is absent from cited records {claim.cited_record_ids}."
+            if val is None or not str(val).strip():
+                continue
+            if _entity_present(str(val), cited_evs, corpus_tokens):
+                continue
+            # A list written as one string ("whoami.exe, net.exe"): every item must be present.
+            items = [i for i in _LIST_SPLIT_RE.split(str(val)) if i.strip()]
+            missing = [i for i in items if not _entity_present(i, cited_evs, corpus_tokens)]
+            if len(items) < 2 or missing:
+                shown = f"'{val}'" if len(items) < 2 else f"'{val}' (missing: {missing})"
+                return f"Claim {role_name} {shown} is absent from cited records {claim.cited_record_ids}."
 
         # Even if unstructured, every IPv4 explicitly asserted in text must appear in cited rows.
         for ip in _IPV4_RE.findall(claim.text):
@@ -220,23 +242,23 @@ class ClaimVerifier:
                     )
                 for k, v in expected_vals.items():
                     if not any(
-                        str(ev.raw_fields.get(k, "")).lower() == str(v).lower()
-                        for ev in matching_table
+                        _norm(ev.raw_fields.get(k, "")) == _norm(v) for ev in matching_table
                     ):
                         return f"Predicate '{claim.predicate}' requires {k}={v!r} in cited records."
 
         # Check every structured attribute against cited raw_fields.
         for attr_key, attr_val in claim.attributes.items():
             candidate_fields = _FIELD_ALIASES.get(attr_key.lower(), (attr_key,))
-            matched = False
-            for ev in cited_evs:
-                for fname in candidate_fields:
-                    if fname in ev.raw_fields and str(ev.raw_fields[fname]).lower() == str(attr_val).lower():
-                        matched = True
-                        break
-                if matched:
-                    break
-            if not matched:
+            # A list value asserts each element; every one must appear in a cited record field.
+            wanted = attr_val if isinstance(attr_val, list) else [attr_val]
+            values = {
+                _norm(ev.raw_fields[fname])
+                for ev in cited_evs
+                for fname in candidate_fields
+                if fname in ev.raw_fields
+            }
+            unmatched = [v for v in wanted if _norm(v) not in values]
+            if not wanted or unmatched:
                 return (
                     f"Attribute {attr_key}={attr_val!r} is not supported by cited record fields."
                 )
@@ -261,7 +283,7 @@ class ClaimVerifier:
         if claim.classification == "malicious":
             for hyp in state.hypotheses:
                 if (
-                    "benign" in hyp.statement.lower()
+                    hyp.is_benign
                     and hyp.status == "supported"
                     and (cited_ids & set(hyp.evidence_for))
                 ):
@@ -270,7 +292,7 @@ class ClaimVerifier:
                         f"supports benign hypothesis '{hyp.hypothesis_id}'."
                     )
                 if (
-                    "benign" not in hyp.statement.lower()
+                    hyp.is_malicious
                     and hyp.status == "refuted"
                     and (cited_ids & set(hyp.evidence_against))
                 ):
@@ -306,21 +328,68 @@ class ClaimVerifier:
                 content=f"Claim: {claim.text}\n\nCited Evidence:\n{ev_text}",
             ),
         ]
-        resp = llm.complete(messages, tools=None, prompt_version=prompt_version)
         try:
-            verdict = json.loads(resp.content.strip())
-            if verdict.get("supports") is True:
-                return None
-            return f"LLM verifier rejected claim: {verdict.get('reason', 'unsupported')}"
+            resp = llm.complete(messages, tools=None, prompt_version=prompt_version)
+        except (RuntimeError, TimeoutError, ValueError) as exc:
+            # Fail closed: a claim the judge could not check is not treated as verified.
+            return f"LLM verifier unavailable ({type(exc).__name__}); claim left unverified."
+        text = resp.content.strip()
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            verdict = json.loads(text[start : end + 1] if 0 <= start < end else text)
         except json.JSONDecodeError:
             return "LLM verifier returned non-JSON verdict."
+        if not isinstance(verdict, dict):
+            return "LLM verifier returned non-JSON verdict."
+        if verdict.get("supports") is True:
+            return None
+        return f"LLM verifier rejected claim: {verdict.get('reason', 'unsupported')}"
+
+
+def _norm(value: Any) -> str:
+    """Normalise a value for comparison: escaping, quotes, case and whitespace.
+
+    Models often re-escape backslashes (``C:\\\\Admin`` for ``C:\\Admin``) or quote values;
+    neither changes what the value asserts.
+    """
+    text = _MULTI_BACKSLASH_RE.sub(r"\\", str(value))
+    text = text.strip().strip("\"'`").strip()
+    return " ".join(text.casefold().split())
+
+
+def _record_strings(ev: EvidenceRecord) -> list[str]:
+    strings = [_norm(e) for e in ev.entities]
+    strings.append(_norm(ev.observed_fact))
+    strings.extend(_norm(v) for v in ev.raw_fields.values())
+    return strings
 
 
 def _collect_record_strings(cited_evs: list[EvidenceRecord]) -> list[str]:
-    tokens: list[str] = []
+    return [tok for ev in cited_evs for tok in _record_strings(ev)]
+
+
+def _entity_present(value: str, cited_evs: list[EvidenceRecord], corpus_tokens: list[str]) -> bool:
+    """Whether a claimed subject/object appears in the cited records.
+
+    First as a whole (substring of one field, as before but normalised). Failing that, a
+    multi-word phrase passes when every content word appears in the fields of one single
+    cited record, e.g. "IT-Ops Systems Administrator" against department ``IT-Ops`` and
+    title ``Systems Administrator``. Words must come from the same record, so facts from
+    different records cannot be stitched together.
+    """
+    norm = _norm(value)
+    # Strip optional type prefix like "user:U17" -> "u17"
+    short = norm.split(":", 1)[-1]
+    if any(norm in tok or short in tok for tok in corpus_tokens):
+        return True
+    words = [w for w in short.split() if w not in _PHRASE_STOPWORDS]
+    if len(words) < 2:
+        return False
     for ev in cited_evs:
-        tokens.extend(e.lower() for e in ev.entities)
-        tokens.append(ev.observed_fact.lower())
-        for val in ev.raw_fields.values():
-            tokens.append(str(val).lower())
-    return tokens
+        record_words = {w for s in _record_strings(ev) for w in _RECORD_WORD_SPLIT_RE.split(s) if w}
+        if all(
+            w in record_words or (len(w) >= 4 and any(w in rw for rw in record_words))
+            for w in words
+        ):
+            return True
+    return False

@@ -20,6 +20,31 @@ ALLOWED_TABLES = (
 )
 TableName = Literal["users", "auth_events", "process_events", "network_events", "dns_events"]
 
+# Bookkeeping columns that code needs but the model must never see. On the bundled data
+# ``scenario_id`` names the scenario (e.g. ``rdp_powershell_lateral``) and so gives away the
+# answer; ``environment_id`` can do the same. They stay in tool rows for the ledger and graph.
+MODEL_HIDDEN_FIELDS: frozenset[str] = frozenset({"scenario_id", "environment_id"})
+
+
+def strip_hidden_fields(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy of ``rows`` without fields the model must not see, including in schema listings."""
+    cleaned: list[dict[str, Any]] = []
+    for row in rows:
+        out = {k: v for k, v in row.items() if k not in MODEL_HIDDEN_FIELDS}
+        if isinstance(out.get("columns"), list):
+            out["columns"] = [
+                c
+                for c in out["columns"]
+                if not (
+                    (isinstance(c, dict) and c.get("name") in MODEL_HIDDEN_FIELDS)
+                    or (isinstance(c, str) and c in MODEL_HIDDEN_FIELDS)
+                )
+            ]
+        if isinstance(out.get("indexed_columns"), list):
+            out["indexed_columns"] = [c for c in out["indexed_columns"] if c not in MODEL_HIDDEN_FIELDS]
+        cleaned.append(out)
+    return cleaned
+
 # Neutralize pseudo-delimiters and prompt-framing tags inside untrusted telemetry strings.
 _SPOOF_PATTERNS = re.compile(
     r"(\[(?:BEGIN|END)\s+UNTRUSTED[^\]]*\]|<\|(?:im_start|im_end|system|assistant|user)\|>)",
@@ -181,7 +206,7 @@ class ToolResult(BaseModel):
         """Render structured JSON wrapped with a per-call nonce and sanitized fields."""
         nonce = secrets.token_hex(6)
         payload = self.model_dump(mode="json")
-        payload["rows"] = sanitize_untrusted_value(payload["rows"])
+        payload["rows"] = sanitize_untrusted_value(strip_hidden_fields(payload["rows"]))
         if payload.get("error"):
             payload["error"] = sanitize_untrusted_value(payload["error"])
         return (

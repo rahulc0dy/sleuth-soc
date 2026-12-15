@@ -172,6 +172,8 @@ class EvalResult(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     timeline_ids: list[str] = Field(default_factory=list)
     malicious_record_ids: list[str] = Field(default_factory=list)
+    # None for results written before this field existed.
+    claims_checked: bool | None = None
     claims_total: int = 0
     claims_verified: int = 0
     claims_unsupported: int = 0

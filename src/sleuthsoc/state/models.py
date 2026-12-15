@@ -13,6 +13,10 @@ StopReason = Literal[
     "resolved", "escalate", "budget_exhausted", "insufficient_evidence", "error"
 ]
 HypothesisStatus = Literal["active", "supported", "weakened", "refuted", "inconclusive"]
+# What a hypothesis claims about the alert. "other" covers explanations that are neither an
+# attack nor authorised activity (misconfiguration, a broken rule, a test).
+HypothesisKind = Literal["benign", "malicious", "other"]
+HYPOTHESIS_KINDS: tuple[str, ...] = ("benign", "malicious", "other")
 
 
 class Budget(BaseModel):
@@ -156,6 +160,8 @@ class Hypothesis(BaseModel):
 
     hypothesis_id: str = Field(min_length=1)
     statement: str = Field(min_length=1)
+    # Set by the model; None for hypotheses from older runs or models that omit it.
+    kind: HypothesisKind | None = None
     status: HypothesisStatus = "active"
     support_score: float = Field(default=0.0, ge=0.0)
     contradict_score: float = Field(default=0.0, ge=0.0)
@@ -164,6 +170,25 @@ class Hypothesis(BaseModel):
     evidence_for: list[str] = Field(default_factory=list)
     evidence_against: list[str] = Field(default_factory=list)
     evidence_assessments: dict[str, EvidenceAssessment] = Field(default_factory=dict)
+
+    @property
+    def effective_kind(self) -> HypothesisKind:
+        """The declared kind, or for hypotheses without one the old keyword rule.
+
+        The fallback keeps runs that predate ``kind`` working: a statement containing
+        "benign" is benign and anything else counts as malicious.
+        """
+        if self.kind is not None:
+            return self.kind
+        return "benign" if "benign" in self.statement.lower() else "malicious"
+
+    @property
+    def is_benign(self) -> bool:
+        return self.effective_kind == "benign"
+
+    @property
+    def is_malicious(self) -> bool:
+        return self.effective_kind == "malicious"
 
 
 class PlanStep(BaseModel):
